@@ -5597,6 +5597,12 @@ class SyncEngine:
         # READ timeout or HTTP error does NOT stop the loop: a connection was
         # made and a later fetch may succeed, and skipping it would leave that
         # bucket's checkpoint behind a pause/private window.
+        # Only the cold-start caller ("capture_resume", run before the trackers
+        # are started) stops early. On pause/resume/private-time the server is
+        # expected up: a short restart there must not cost the later fetches,
+        # or every bucket's checkpoint stays behind the private window and the
+        # next sync uploads it.
+        stop_when_unreachable = reason == "capture_resume"
         server_unreachable = False
 
         def _collect(fetcher) -> None:
@@ -5609,7 +5615,7 @@ class SyncEngine:
                         bucket_ids.add(bucket.id)
                         buckets.append(bucket)
             except AWConnectionError as e:
-                server_unreachable = True
+                server_unreachable = stop_when_unreachable
                 logger.debug(f"_advance_checkpoints_to_now: {getattr(fetcher, '__name__', '?')}: {e}")
             except AWClientError as e:
                 logger.debug(f"_advance_checkpoints_to_now: {getattr(fetcher, '__name__', '?')}: {e}")
