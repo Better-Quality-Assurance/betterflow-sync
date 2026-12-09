@@ -244,6 +244,7 @@ hiddenimports = [
     "self_updater",
     "update_checker",
     "system_events",
+    "macos_terminate",  # applicationShouldTerminate: hook (#332), imported by ui.tray
     "auth.browser_auth",
     "sync.macos_window_watcher",
     "sync.macos_input_watcher",

@@ -2618,6 +2618,7 @@ class BetterFlowApp:
             on_preferences=self._on_preferences,
             on_logout=self._on_logout,
             on_quit=self._on_quit,
+            on_system_quit=self._on_system_quit,
             on_project_change=self._on_project_change,
             on_private_toggle=self._on_private_toggle,
             on_sync_now=self._on_sync_now,
@@ -4283,6 +4284,18 @@ class BetterFlowApp:
         logger.info("Quit requested")
         self._shutdown_event.set()
         self.tray.stop()
+
+    def _on_system_quit(self) -> None:
+        """macOS is quitting the app: logout, restart, shutdown or a quit Apple Event (#332).
+
+        Called on the main thread from NSApplication's applicationShouldTerminate:.
+        AppKit exit()s the process as soon as this returns, so the finally in
+        run() never gets its turn: the shutdown has to happen HERE, completely.
+        The main thread is not a scheduler worker, so draining is safe.
+        """
+        logger.info("Quit requested by macOS")
+        self._shutdown_event.set()
+        self._shutdown()
 
     def _on_tray_died(self) -> None:
         """Handle dead tray icon (ghost process).
