@@ -63,6 +63,7 @@ try:
     from ..clipboard import clipboard_available, copy_to_clipboard
     from ..hardware_serial import get_hardware_serial
     from ..machine_arch import ARM64, is_rosetta_translated, process_arch, true_machine_arch
+    from ..macos_terminate import install_terminate_handler
     from ..notifications import send_notification
 except ImportError:
     from clipboard import clipboard_available, copy_to_clipboard  # type: ignore[no-redef]
@@ -73,6 +74,7 @@ except ImportError:
         process_arch,
         true_machine_arch,
     )
+    from macos_terminate import install_terminate_handler  # type: ignore[no-redef]
     from notifications import send_notification  # type: ignore[no-redef]
 
 
@@ -726,6 +728,7 @@ class TrayIcon:
         on_check_update: Optional[Callable[[], None]] = None,
         on_tray_died: Optional[Callable[[], None]] = None,
         on_show_hours: Optional[Callable[[], Optional[str]]] = None,
+        on_system_quit: Optional[Callable[[], None]] = None,
     ):
         """Initialize tray icon.
 
@@ -745,6 +748,9 @@ class TrayIcon:
             on_cancel_login: Callback when user cancels in-progress login
             on_install_update: Callback when user clicks Install & Restart (receives asset URL)
             on_tray_died: Callback when the tray icon becomes invalid (ghost process detection)
+            on_system_quit: macOS only. Runs the full shutdown when macOS quits
+                the app (logout, restart, shutdown, quit Apple Event). Must
+                finish before returning: AppKit exits the process right after.
         """
         if pystray is None:
             raise ImportError("pystray is required for system tray support")
@@ -755,6 +761,7 @@ class TrayIcon:
         self._on_preferences = on_preferences  # callback(key, value) for setting changes
         self._on_logout = on_logout
         self._on_quit = on_quit
+        self._on_system_quit = on_system_quit
         self._on_project_change = on_project_change
         self._on_private_toggle = on_private_toggle
         self._on_sync_now = on_sync_now
@@ -2059,6 +2066,12 @@ class TrayIcon:
                 # icon visible on THIS (main) thread before the loop and pass
                 # a no-op setup.
                 self._icon.visible = True
+                # A quit from macOS (logout, restart, quit Apple Event) calls
+                # NSApplication terminate:, which exit()s from inside run()
+                # and skips every Python finally, including the app's
+                # shutdown (#332). Run that shutdown before AppKit exits.
+                if self._on_system_quit is not None:
+                    install_terminate_handler(self._icon._app, self._on_system_quit)
                 self._icon.run(setup=lambda icon: None)
             else:
                 # Windows/Linux: the tray icon's native handle isn't created
