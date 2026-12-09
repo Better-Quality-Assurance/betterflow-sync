@@ -155,6 +155,20 @@ class AWClientError(Exception):
     pass
 
 
+class AWConnectionError(AWClientError):
+    """No connection to the ActivityWatch server, after all connect retries.
+
+    Raised when every attempt ended in a requests ConnectionError: refused
+    (server not running, the common case at cold start), reset, dropped, or a
+    connect timeout (ConnectTimeout subclasses ConnectionError and is caught
+    first, so a connection that never opened counts as no connection).
+    Distinct from a READ timeout or an HTTP error, where a connection was made
+    and a later request may succeed. A caller about to make
+    more requests to the same server may stop on this error: three failures
+    in a row with backoff mean the next request is very unlikely to connect.
+    """
+
+
 class AWClient:
     """Client for reading from local ActivityWatch server."""
 
@@ -224,7 +238,7 @@ class AWClient:
                         self.reset_session()
                         time.sleep(self._CONNECT_BACKOFF[min(attempt, len(self._CONNECT_BACKOFF) - 1)])
                         continue
-                raise AWClientError(f"Cannot connect to ActivityWatch at {self.base_url}") from e
+                raise AWConnectionError(f"Cannot connect to ActivityWatch at {self.base_url}") from e
             except requests.exceptions.Timeout as e:
                 raise AWClientError("ActivityWatch request timed out") from e
             except requests.exceptions.HTTPError as e:
@@ -232,7 +246,7 @@ class AWClient:
             except Exception as e:
                 raise AWClientError(f"Unexpected error: {e}") from e
         # Unreachable: the loop either returns or raises on every path.
-        raise AWClientError(f"Cannot connect to ActivityWatch at {self.base_url}") from last_exc
+        raise AWConnectionError(f"Cannot connect to ActivityWatch at {self.base_url}") from last_exc
 
     def reset_session(self) -> None:
         """Drop pooled connections and create a fresh session.

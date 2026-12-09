@@ -32,7 +32,7 @@ except ImportError:
 try:
     from ..browser_tracker import is_browser_app
     from ..config import Config
-    from .aw_client import AWClientError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
+    from .aw_client import AWClientError, AWConnectionError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
     from .bf_client import (
         BetterFlowClientError, BetterFlowAuthError, REASON_NO_CONFIRMATION,
         REASON_CREDENTIALS_CHANGED, SyncResult,
@@ -58,7 +58,7 @@ try:
 except ImportError:
     from browser_tracker import is_browser_app
     from config import Config
-    from sync.aw_client import AWClientError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
+    from sync.aw_client import AWClientError, AWConnectionError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
     from sync.bf_client import (
         BetterFlowClientError, BetterFlowAuthError, REASON_NO_CONFIRMATION,
         REASON_CREDENTIALS_CHANGED, SyncResult,
@@ -5589,14 +5589,31 @@ class SyncEngine:
 
         bucket_ids: set[str] = set()
         buckets: list = []
+        # All four fetchers read the same /buckets/ endpoint. Once one gets no
+        # connection at all (AWConnectionError: every retry refused, reset,
+        # dropped or connect-timed-out), the rest would fail the same way, each
+        # paying AWClient's full retry backoff. On a cold start this runs before
+        # the trackers are started, so that was ~3 s added to every launch. A
+        # READ timeout or HTTP error does NOT stop the loop: a connection was
+        # made and a later fetch may succeed, and skipping it would leave that
+        # bucket's checkpoint behind a pause/private window.
+        server_unreachable = False
 
         def _collect(fetcher) -> None:
+            nonlocal server_unreachable
+            if server_unreachable:
+                return
             try:
                 for bucket in fetcher():
                     if bucket.id not in bucket_ids:
                         bucket_ids.add(bucket.id)
                         buckets.append(bucket)
-            except (AWClientError, TypeError, AttributeError) as e:
+            except AWConnectionError as e:
+                server_unreachable = True
+                logger.debug(f"_advance_checkpoints_to_now: {getattr(fetcher, '__name__', '?')}: {e}")
+            except AWClientError as e:
+                logger.debug(f"_advance_checkpoints_to_now: {getattr(fetcher, '__name__', '?')}: {e}")
+            except (TypeError, AttributeError) as e:
                 logger.debug(f"_advance_checkpoints_to_now: {getattr(fetcher, '__name__', '?')}: {e}")
 
         _collect(self.aw.get_window_buckets)
