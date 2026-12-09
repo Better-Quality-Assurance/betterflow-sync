@@ -4295,7 +4295,12 @@ class BetterFlowApp:
         """
         logger.info("Quit requested by macOS")
         self._shutdown_event.set()
-        self._shutdown()
+        try:
+            self._shutdown()
+        finally:
+            # Shutdown is done (or failed): nothing left worth keeping the
+            # process for. Normally AppKit exits first and this never fires.
+            _arm_hard_exit(_SYSTEM_QUIT_HARD_EXIT_SECONDS, exit_code=0, name="system-quit-hard-exit")
 
     def _on_tray_died(self) -> None:
         """Handle dead tray icon (ghost process).
@@ -4525,9 +4530,14 @@ _instance_lock = SingleInstanceLock()
 # guard exists to kill (reproduced 2026-07-23). The backstop below makes the
 # exit unconditional even when cleanup hangs.
 _TRAY_DIED_HARD_EXIT_SECONDS = 10.0
+# After a macOS quit has run the shutdown, AppKit normally exits at once. An
+# NSApplication left subclassed by an in-process Tk window (first-run wizard,
+# permission gate) can swallow terminate: and keep the run loop alive, with the
+# scheduler already stopped (#332 review). This backstop ends that process.
+_SYSTEM_QUIT_HARD_EXIT_SECONDS = 3.0
 
 
-def _arm_hard_exit(timeout: float) -> None:
+def _arm_hard_exit(timeout: float, exit_code: int = 1, name: str = "tray-died-hard-exit") -> None:
     """Guarantee the process exits ``timeout`` seconds from now, no matter what
     the caller does next.
 
@@ -4537,9 +4547,9 @@ def _arm_hard_exit(timeout: float) -> None:
 
     def _hard_exit() -> None:
         time.sleep(timeout)
-        os._exit(1)
+        os._exit(exit_code)
 
-    threading.Thread(target=_hard_exit, name="tray-died-hard-exit", daemon=True).start()
+    threading.Thread(target=_hard_exit, name=name, daemon=True).start()
 
 
 # Exit codes for the isolated ``--privacy-notice`` child process. The parent

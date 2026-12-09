@@ -128,13 +128,23 @@ def test_install_is_a_no_op_off_macos(monkeypatch):
     assert macos_terminate.install_terminate_handler(object(), lambda: None) is None
 
 
-def test_system_quit_runs_the_full_shutdown_synchronously():
+def test_system_quit_runs_the_full_shutdown_synchronously(monkeypatch):
+    from src import main as main_mod
     from src.main import BetterFlowApp
+
+    armed = []
+    monkeypatch.setattr(main_mod, "_arm_hard_exit", lambda *a, **k: armed.append((a, k)))
 
     app = BetterFlowApp.__new__(BetterFlowApp)
     app._shutdown_event = threading.Event()
     seen = []
-    app._shutdown = Mock(side_effect=lambda *a, **k: seen.append(threading.current_thread()))
+    armed_during_shutdown = []
+
+    def fake_shutdown(*a, **k):
+        seen.append(threading.current_thread())
+        armed_during_shutdown.append(len(armed))
+
+    app._shutdown = Mock(side_effect=fake_shutdown)
 
     app._on_system_quit()
 
@@ -143,6 +153,41 @@ def test_system_quit_runs_the_full_shutdown_synchronously():
     app._shutdown.assert_called_once_with()
     assert seen == [threading.current_thread()]
     assert app._shutdown_event.is_set()
+    # Backstop for an NSApplication that swallows terminate: (in-process Tk):
+    # a clean exit code, armed only after the shutdown has finished.
+    assert armed_during_shutdown == [0], "hard exit armed before the shutdown finished"
+    assert len(armed) == 1
+    assert armed[0][1].get("exit_code") == 0
+
+
+def test_system_quit_still_arms_the_exit_when_shutdown_raises(monkeypatch):
+    from src import main as main_mod
+    from src.main import BetterFlowApp
+
+    armed = []
+    monkeypatch.setattr(main_mod, "_arm_hard_exit", lambda *a, **k: armed.append((a, k)))
+    app = BetterFlowApp.__new__(BetterFlowApp)
+    app._shutdown_event = threading.Event()
+    app._shutdown = Mock(side_effect=RuntimeError("cleanup failed"))
+
+    with pytest.raises(RuntimeError):
+        app._on_system_quit()
+
+    assert len(armed) == 1
+    assert armed[0][1].get("exit_code") == 0
+
+
+@darwin_only
+def test_delegate_returns_an_integer_reply_to_appkit():
+    import objc
+
+    from src import macos_terminate
+
+    cls = macos_terminate._get_delegate_class()
+    sig = objc.splitSignature(cls.applicationShouldTerminate_.signature)
+    # NSApplicationTerminateReply is NSUInteger ('Q'); an object return ('@')
+    # would hand AppKit a pointer instead of NSTerminateNow.
+    assert sig[0] in (b"Q", b"I", b"L"), sig
 
 
 def test_app_hands_its_system_quit_to_the_tray():

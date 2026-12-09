@@ -33,8 +33,9 @@ logger = logging.getLogger(__name__)
 NS_TERMINATE_CANCEL = 0
 NS_TERMINATE_NOW = 1
 
-# Strong reference: NSApplication.delegate is a weak property, so an
-# otherwise-unreferenced delegate is deallocated and the hook silently vanishes.
+# Strong reference: NSApplication.delegate is a weak (assign) property in
+# AppKit's contract; PyObjC happens to keep the proxy alive today, but holding
+# our own reference does not depend on that.
 _installed_delegate = None
 _delegate_class = None
 
@@ -44,6 +45,11 @@ def _get_delegate_class():
     if _delegate_class is not None:
         return _delegate_class
 
+    # AppKit must be loaded before the class is defined: its metadata is what
+    # types applicationShouldTerminate: as returning NSUInteger. Without it
+    # PyObjC types the method as returning an object, and NSTerminateNow would
+    # reach AppKit as an NSNumber pointer.
+    import AppKit  # noqa: F401
     import objc
     from Foundation import NSObject
 
