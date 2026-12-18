@@ -31,8 +31,7 @@ except ImportError:
 
 try:
     from ..browser_tracker import is_browser_app
-    from ..config import Config
-    from ..meeting_confirm import MAX_SPAN_SECONDS as MEETING_CONFIRM_MAX_SECONDS
+    from ..config import Config, MEETING_CONFIRM_MAX_SPAN_SECONDS
     from .aw_client import AWClientError, AWConnectionError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
     from .bf_client import (
         BetterFlowClientError, BetterFlowAuthError, REASON_NO_CONFIRMATION,
@@ -59,8 +58,7 @@ try:
     )
 except ImportError:
     from browser_tracker import is_browser_app
-    from config import Config
-    from meeting_confirm import MAX_SPAN_SECONDS as MEETING_CONFIRM_MAX_SECONDS
+    from config import Config, MEETING_CONFIRM_MAX_SPAN_SECONDS
     from sync.aw_client import AWClientError, AWConnectionError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
     from sync.bf_client import (
         BetterFlowClientError, BetterFlowAuthError, REASON_NO_CONFIRMATION,
@@ -895,7 +893,7 @@ class SyncEngine:
         # and the question is never asked.
         self._front_windows = FrontWindowLog()
         if self._call_detector is not None:
-            self._call_detector.window_observer = self._front_windows.record
+            self._call_detector.window_observer = self._observe_front_window
 
         # Microphone-in-use meeting detection: the system-level companion to
         # the window-title CallDetector above — it keeps seeing a meeting when
@@ -3485,18 +3483,12 @@ class SyncEngine:
         #
         # Clamp the END to the window close instead of dropping: the 21:45-22:00
         # portion is real, in-window, and ours to keep; everything past 22:00 is not.
-        if not self.config.working_hours.allows(start):
+        clipped = self.config.working_hours.clip_span(start, end)
+        if clipped is None:
             logger.debug("Dropping %s_time span starting %s: outside working hours",
                          kind, start.isoformat())
             return
-
-        close = self.config.working_hours.window_close_after(start)
-        if close is not None and end > close:
-            logger.debug(
-                "Clamping %s_time span end %s -> %s (working-hours close)",
-                kind, end.isoformat(), close.isoformat(),
-            )
-            end = close
+        start, end = clipped
 
         duration = (end - start).total_seconds()
         if duration < 1:
@@ -3662,33 +3654,47 @@ class SyncEngine:
             return
         self._send_status_span(kind="lock", start=start, end=end)
 
+    def _observe_front_window(self, app, url, timestamp, duration) -> None:
+        """Feed the front-window log, but only while the server has the question
+        switched on: with it off nothing is remembered at all."""
+        if self.config.capabilities.meeting_confirm:
+            self._front_windows.record(app, url, timestamp, duration)
+        else:
+            self._front_windows.clear()
+
     def teams_was_front_at(self, when: datetime) -> bool:
-        """True only if Teams was the front window at ``when`` (unknown = False)."""
-        return self._front_windows.teams_at(when)
+        """True only if Teams was the front window just after ``when`` (the last
+        input of an idle stretch). Unknown is False."""
+        return self._front_windows.teams_after(when)
 
     def send_meeting_confirmed(self, start: datetime, end: datetime) -> None:
         """Upload one meeting_confirmed event for a span the person said Yes to.
 
         Gated on ``capabilities.meeting_confirm`` exactly like send_lock_event
         (an old server would misfile an unknown bucket_type as regular work).
-        The working-hours rule matches _send_status_span, which sends the
-        idle_time event for the same span: a span starting outside hours is
-        dropped and its end is clamped to the window close. Duration is capped
-        at 4 h; the server enforces its own ceiling too.
+        The working-hours rule is the ONE rule _send_status_span uses
+        (``WorkingHoursConfig.clip_span``), which the dialog also applied to the
+        span it showed, so the span uploaded is the span asked about. Duration is
+        capped at 4 h; the server enforces its own ceiling too.
 
         bucket_id is bf-meeting_<host>, NOT bf-status_<host>: the server patches
         a re-sent row by device + bucket_id + timestamp, and the idle_time row
         for the same span has the same timestamp under bf-status.
+
+        A Yes is never lost to one failed send: on a network failure OR an auth
+        error it is queued, exactly like activity events. The queue ties the row
+        to the account that is signed in now (``_egress_enqueue``), refuses it if
+        another account has taken over, and drops it when one does, so it can
+        only ever be delivered under the person who said Yes.
         """
         if not self.config.capabilities.meeting_confirm:
             logger.debug("Dropping meeting_confirmed (server has not advertised it)")
             return
-        if not self.config.working_hours.allows(start):
+        clipped = self.config.working_hours.clip_span(start, end)
+        if clipped is None:
             return
-        close = self.config.working_hours.window_close_after(start)
-        if close is not None and end > close:
-            end = close
-        duration = min((end - start).total_seconds(), MEETING_CONFIRM_MAX_SECONDS)
+        start, end = clipped
+        duration = min((end - start).total_seconds(), MEETING_CONFIRM_MAX_SPAN_SECONDS)
         if duration < 1:
             return
         event = self._stamp_project({
@@ -3703,7 +3709,11 @@ class SyncEngine:
             self._note_delivery_attempt()
             result = self._egress_send([event])
         except BetterFlowAuthError as e:
-            logger.warning("Auth error sending meeting_confirmed — not queued: %s", e)
+            # Unlike an idle span, a Yes is an explicit answer that is never
+            # asked again. The queue is account-tagged, so queueing here cannot
+            # deliver it under a different login.
+            logger.warning("Auth error sending meeting_confirmed — queueing: %s", e)
+            self._egress_enqueue([event])
             return
         if result.success:
             logger.info("Sent meeting_confirmed event (%.0fs)", duration)

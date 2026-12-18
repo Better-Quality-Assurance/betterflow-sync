@@ -12,6 +12,7 @@ import pytest
 from src.config import Config
 from src.idle_manager import IdleManager
 from src.meeting_confirm import MeetingQuestion
+from src.meeting_dialog import YES, DialogResult
 
 IDLE_START = datetime(2026, 12, 18, 14, 1, 29, tzinfo=timezone.utc)
 
@@ -234,13 +235,14 @@ def test_yes_sends_exactly_one_meeting_event_and_idle_time_is_still_sent(tmp_pat
 
     def ask(s, e):
         answers.append((s, e))
-        return True
+        return DialogResult(YES)
 
     question = MeetingQuestion(
         is_enabled=lambda: cfg.capabilities.meeting_confirm,
         session=lambda: (True, None),
         upload=eng.send_meeting_confirmed,
         ask=ask,
+        clip=lambda s, e: cfg.working_hours.clip_span(s, e),
         min_span_seconds=cfg.sync.idle_pause_minutes * 60,
         supported=lambda: True,
     )

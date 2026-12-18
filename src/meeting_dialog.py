@@ -1,9 +1,15 @@
 """The "Were you in a meeting?" dialog.
 
 A "yes" adds paid hours, so this module is built around one rule: ONLY an
-explicit Yes returns True. A timeout, a closed or cancelled dialog, a missing
-tool, a non-zero exit, output we do not recognise, an unsupported platform and
-a quit while the dialog is open all return False.
+explicit Yes has outcome ``YES``. ``ask`` says what happened in four words:
+
+* ``YES``: the person pressed "Yes, count it" (the only outcome that counts);
+* ``NO``: the No button, Escape, an unsupported platform, or a quit while the
+  dialog was open;
+* ``TIMEOUT``: the dialog gave up on its own after two minutes;
+* ``FAILED``: the dialog is broken (could not start, non-zero exit, output we do
+  not recognise, hung past its own timeout). The result carries the exit code
+  and a short stderr, so a broken dialog is visible and never reads as a No.
 
 The dialog is a separate OS process, so it can never block the sync or idle
 threads, and it closes itself after two minutes:
@@ -26,6 +32,7 @@ import os
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from typing import Optional
 
@@ -40,14 +47,34 @@ DIALOG_SECONDS = 120
 #: Backstop: if the child outlives its own timeout by this much it is killed.
 _KILL_AFTER_SECONDS = DIALOG_SECONDS + 30
 
-_MAC_YES_OUTPUT = f"BF-ANSWER:{YES_LABEL}:false"
+_MAC_ANSWER_PREFIX = "BF-ANSWER:"
+_MAC_YES_OUTPUT = f"{_MAC_ANSWER_PREFIX}{YES_LABEL}:false"
+# osascript exit when the person presses Escape or Cmd-period: not a failure.
+_MAC_USER_CANCELED = "(-128)"
+
+#: What a dialog can end in. Only YES counts as work.
+YES = "yes"
+NO = "no"
+TIMEOUT = "timeout"
+FAILED = "failed"
+
+#: How much child stderr is kept (it is logged and sent to the error reporter).
+MAX_STDERR_CHARS = 300
+
+
+@dataclass(frozen=True)
+class DialogResult:
+    outcome: str
+    returncode: Optional[int] = None
+    stderr: str = ""
 
 # WScript.Shell.Popup: MB_YESNO (4) + MB_ICONQUESTION (32) + MB_DEFBUTTON2 (256,
 # the second button, No) + MB_TOPMOST (0x40000, or it opens behind Teams).
 WINDOWS_POPUP_FLAGS = 4 + 32 + 256 + 0x40000
 WINDOWS_POPUP_SECONDS = DIALOG_SECONDS
 WINDOWS_TEXT_ENV = "BETTERFLOW_MEETING_TEXT"
-_WINDOWS_YES_OUTPUT = "6"  # IDYES
+# WScript.Shell.Popup return values: IDYES, IDNO, and -1 when it timed out.
+_WINDOWS_ANSWERS = {"6": YES, "7": NO, "-1": TIMEOUT}
 
 _open_lock = threading.Lock()
 _open: list = []
@@ -106,25 +133,44 @@ def _command(text: str):
     return cmd, env, getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def _is_yes(returncode, stdout: str) -> bool:
-    if returncode != 0:
-        return False
+def _classify(returncode, stdout: str, stderr: str) -> DialogResult:
+    """Turn what the child printed into one outcome. Anything unrecognised is
+    FAILED (never YES): a Yes needs the exact answer text AND a zero exit."""
+    failed = DialogResult(FAILED, returncode, _short(stderr))
     answer = (stdout or "").strip()
     if sys.platform == "darwin":
-        return answer == _MAC_YES_OUTPUT
+        if returncode != 0:
+            if _MAC_USER_CANCELED in (stderr or ""):
+                return DialogResult(NO, returncode)
+            return failed
+        if not answer.startswith(_MAC_ANSWER_PREFIX):
+            return failed
+        button, _, gave_up = answer[len(_MAC_ANSWER_PREFIX):].rpartition(":")
+        if gave_up == "true":
+            return DialogResult(TIMEOUT, returncode)
+        if gave_up == "false" and button == YES_LABEL:
+            return DialogResult(YES, returncode)
+        if gave_up == "false" and button == NO_LABEL:
+            return DialogResult(NO, returncode)
+        return failed
     if sys.platform == "win32":
-        return answer == _WINDOWS_YES_OUTPUT
-    return False
+        outcome = _WINDOWS_ANSWERS.get(answer) if returncode == 0 else None
+        return DialogResult(outcome, returncode) if outcome else failed
+    return failed
 
 
-def ask(start: datetime, end: datetime) -> bool:
-    """Show the dialog and wait. True ONLY for an explicit Yes. Blocking: call
+def _short(text) -> str:
+    return " ".join((text or "").split())[:MAX_STDERR_CHARS]
+
+
+def ask(start: datetime, end: datetime) -> DialogResult:
+    """Show the dialog and wait. Only ``outcome == YES`` counts. Blocking: call
     it from its own thread. Never raises."""
     if not is_supported():
-        return False
+        return DialogResult(NO)
     try:
         cmd, env, flags = _command(build_text(start, end))
-        kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if env is not None:
             kwargs["env"] = env
         if flags:
@@ -132,23 +178,23 @@ def ask(start: datetime, end: datetime) -> bool:
         proc = subprocess.Popen(cmd, **kwargs)
     except Exception as e:
         logger.warning("meeting dialog could not start: %s", e)
-        return False
+        return DialogResult(FAILED, None, _short(str(e)))
     box = {"proc": proc, "closed": False}
     with _open_lock:
         _open.append(box)
     try:
         try:
-            stdout, _ = proc.communicate(timeout=_KILL_AFTER_SECONDS)
+            stdout, stderr = proc.communicate(timeout=_KILL_AFTER_SECONDS)
         except subprocess.TimeoutExpired:
             _kill(proc)
-            return False
+            return DialogResult(FAILED, None, "dialog outlived its own timeout")
         if box["closed"]:
-            return False
-        return _is_yes(proc.returncode, stdout)
+            return DialogResult(NO)
+        return _classify(proc.returncode, stdout, stderr)
     except Exception as e:
         logger.warning("meeting dialog failed: %s", e)
         _kill(proc)
-        return False
+        return DialogResult(FAILED, None, _short(str(e)))
     finally:
         with _open_lock:
             if box in _open:

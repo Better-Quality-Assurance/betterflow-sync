@@ -15,6 +15,7 @@ import pytest
 
 from src.config import Config
 from src.meeting_confirm import MAX_SPAN_SECONDS, MeetingQuestion
+from src.meeting_dialog import FAILED, NO, TIMEOUT, YES, DialogResult
 from src.sync.call_detector import CallDetector, is_teams_window
 from src.sync.front_window_log import FrontWindowLog
 from src.sync.queue import OfflineQueue
@@ -93,7 +94,7 @@ def test_teams_at_idle_start_is_remembered_after_the_window_changes_later():
         ("Safari", "https://teams.microsoft.com/v2/", T0 - timedelta(minutes=5), 600),
         ("Safari", "https://example.com/", T0 + timedelta(minutes=40), 30),
     )
-    assert log.teams_at(T0) is True
+    assert log.teams_after(T0) is True
 
 
 def test_non_teams_at_idle_start_stays_no_even_if_teams_comes_to_the_front_later():
@@ -101,20 +102,20 @@ def test_non_teams_at_idle_start_stays_no_even_if_teams_comes_to_the_front_later
         ("Safari", "https://example.com/", T0 - timedelta(minutes=5), 600),
         ("Microsoft Teams", None, T0 + timedelta(minutes=40), 30),
     )
-    assert log.teams_at(T0) is False
+    assert log.teams_after(T0) is False
 
 
 def test_unknown_front_window_is_not_teams():
-    assert FrontWindowLog().teams_at(T0) is False
+    assert FrontWindowLog().teams_after(T0) is False
     gap = _log_with(("Microsoft Teams", None, T0 - timedelta(hours=2), 60))
-    assert gap.teams_at(T0) is False, "a window that ended long before is not 'front at T0'"
+    assert gap.teams_after(T0) is False, "a window that ended long before is not 'front at T0'"
 
 
 def test_a_growing_heartbeat_event_is_one_window_not_many():
     log = FrontWindowLog()
     for dur in (10, 70, 130, 1900):
         log.record("Microsoft Teams", None, T0 - timedelta(seconds=5), dur)
-    assert log.teams_at(T0) is True
+    assert log.teams_after(T0) is True
     assert len(log._entries) == 1
 
 
@@ -123,7 +124,7 @@ def test_two_buckets_that_disagree_fail_closed():
         ("Microsoft Teams", None, T0 - timedelta(seconds=5), 600),
         ("Safari", "https://example.com/", T0 - timedelta(seconds=5), 600),
     )
-    assert log.teams_at(T0) is False
+    assert log.teams_after(T0) is False
 
 
 def test_the_log_is_bounded():
@@ -138,17 +139,18 @@ def test_malformed_events_never_raise_and_never_count():
     log.record(None, None, T0, 10)
     log.record("Microsoft Teams", None, T0, None)
     log.record("Microsoft Teams", None, T0, "x")
-    assert log.teams_at(T0) is False
+    assert log.teams_after(T0) is False
 
 
 def test_call_detector_feeds_the_log_for_every_window_event():
-    """The feed rides on CallDetector.process_event, the one place both the
-    ActivityWatch and the in-process window streams already pass through."""
+    """The feed rides on CallDetector.process_event. Today only the ActivityWatch
+    window stream passes through it; the in-process stream does so only once
+    PR #335 lands, so this does NOT prove the in-process stream is fed."""
     log = FrontWindowLog()
     det = CallDetector()
     det.window_observer = log.record
     det.process_event("Safari", "Weekly sync", "https://teams.microsoft.com/v2/", T0, 1800)
-    assert log.teams_at(T0 + timedelta(seconds=60)) is True
+    assert log.teams_after(T0 + timedelta(seconds=60)) is True
 
 
 def test_a_failing_observer_never_breaks_call_detection():
@@ -170,7 +172,7 @@ class Harness:
         self.session = (True, "owner-A")
         self.uploads = []
         self.asked = []
-        self.answer = True
+        self.answer = DialogResult(YES)
         self.gate = None
         self.ask_error = None
         kw = dict(
@@ -178,6 +180,7 @@ class Harness:
             session=lambda: self.session,
             upload=lambda s, e: self.uploads.append((s, e)),
             ask=self._ask,
+            clip=lambda s, e: (s, e),
             min_span_seconds=THRESHOLD,
             supported=lambda: True,
         )
@@ -238,8 +241,20 @@ def test_exactly_the_threshold_is_asked():
     assert h.offer(end=T0 + timedelta(seconds=THRESHOLD)) is not None
 
 
-@pytest.mark.parametrize("answer", [False, None, 0, "", "yes", 1, "Yes, count it"])
-def test_only_a_literal_true_uploads(answer):
+@pytest.mark.parametrize(
+    "answer",
+    [
+        DialogResult(NO),
+        DialogResult(TIMEOUT),
+        DialogResult(FAILED, 1, "boom"),
+        True,  # the old bool contract: never a Yes any more
+        "yes",
+        None,
+        DialogResult("YES"),
+        DialogResult("Yes, count it"),
+    ],
+)
+def test_only_the_yes_outcome_uploads(answer):
     h = Harness()
     h.answer = answer
     h.offer()
@@ -248,7 +263,7 @@ def test_only_a_literal_true_uploads(answer):
 
 def test_a_no_uploads_nothing():
     h = Harness()
-    h.answer = False
+    h.answer = DialogResult(NO)
     h.offer()
     assert h.asked and h.uploads == []
 
@@ -274,7 +289,7 @@ def test_capability_turned_off_while_the_dialog_was_open_uploads_nothing():
 
     def ask_then_rollback(start, end):
         h.enabled = False  # the server rolled the switch back mid-dialog
-        return True
+        return DialogResult(YES)
 
     h.q._ask = ask_then_rollback
     h.offer()
@@ -286,7 +301,7 @@ def test_logging_out_while_the_dialog_was_open_uploads_nothing():
 
     def ask_then_logout(start, end):
         h.session = (False, "owner-A")
-        return True
+        return DialogResult(YES)
 
     h.q._ask = ask_then_logout
     h.offer()
@@ -298,7 +313,7 @@ def test_a_different_user_signing_in_while_the_dialog_was_open_uploads_nothing()
 
     def ask_then_switch_user(start, end):
         h.session = (True, "owner-B")
-        return True
+        return DialogResult(YES)
 
     h.q._ask = ask_then_switch_user
     h.offer()
@@ -318,7 +333,7 @@ def test_one_question_per_span():
 
 def test_a_no_does_not_get_asked_again_for_the_same_span():
     h = Harness()
-    h.answer = False
+    h.answer = DialogResult(NO)
     h.offer()
     h.offer()
     assert len(h.asked) == 1

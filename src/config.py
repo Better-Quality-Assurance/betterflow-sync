@@ -432,6 +432,12 @@ class ForegroundActivitySettings:
     min_session_seconds: int = 30  # Skip accidental blips
 
 
+#: Longest span "Were you in a meeting?" ever asks about or uploads. Lives here,
+#: not in the dialog module, so the sync engine and the question share it
+#: without importing each other (the server enforces its own 4 h ceiling too).
+MEETING_CONFIRM_MAX_SPAN_SECONDS = 4 * 3600
+
+
 @dataclass
 class AgentCapabilities:
     """Server-advertised feature gates, keyed by capability name.
@@ -802,6 +808,22 @@ class WorkingHoursConfig:
         else:
             return False                                  # the daylight gap between shifts
         return shift_day in self.working_days
+
+    def clip_span(self, start: "datetime", end: "datetime") -> "Optional[tuple]":
+        """THE working-hours rule for a span that began at ``start`` and ran to
+        ``end``: ``None`` when ``start`` may not be recorded at all, else
+        ``(start, end)`` with ``end`` clamped to the window close. Every sender
+        of a status span, and the "Were you in a meeting?" dialog, goes through
+        this one method, so the span a person is asked about is the span that
+        is uploaded. It checks nothing about length: the caller decides what is
+        too short, and a negative span passes through for the caller to discard.
+        """
+        if not self.allows(start):
+            return None
+        close = self.window_close_after(start)
+        if close is not None and end > close:
+            end = close
+        return start, end
 
     def window_close_after(self, start: "datetime") -> "Optional[datetime]":
         """The instant the working-hours window containing ``start`` closes, in UTC.
