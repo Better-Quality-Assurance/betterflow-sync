@@ -208,8 +208,10 @@ class CallDetector:
         self._last_call_start: Optional[datetime] = None
         self._last_call_end: Optional[datetime] = None
         # Optional tap on EVERY window event (app, url, timestamp, duration),
-        # set by the sync engine to remember what was frontmost. This is the one
-        # place the ActivityWatch and in-process window streams both pass.
+        # set by the sync engine to remember what was frontmost. Today only the
+        # ActivityWatch window stream reaches process_event (sync_engine.py, the
+        # _sync_window_buckets loop); the in-process window stream does not pass
+        # here until PR #335 routes it through the detector.
         self.window_observer: Optional[Callable] = None
 
     def process_event(

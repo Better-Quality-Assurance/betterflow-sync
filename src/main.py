@@ -570,6 +570,11 @@ class SyncCoordinator:
     def flush_idle_event(self) -> None:
         self.idle_mgr.flush_idle_event()
 
+    def record_interruption(self) -> None:
+        """A sleep, wake, lock, unlock or display change just happened: an idle
+        span containing it is never asked about. See IdleManager."""
+        self.idle_mgr.record_interruption()
+
     def record_wake(self, wake_ts: Optional[datetime] = None) -> None:
         """Anchor idle detection to a fresh system-wake instant.
 

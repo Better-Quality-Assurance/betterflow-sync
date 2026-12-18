@@ -41,6 +41,11 @@ class IdleManager:
         # post-wake idle pause can never reach back before the machine woke
         # up. See _clamp_to_last_wake for why this matters.
         self._last_wake_ts: Optional[datetime] = None
+        # Most recent system sleep / wake, screen lock / unlock, or display
+        # off / on, from SystemEventHandler. Unlike _last_wake_ts it never moves
+        # idle_start: it only answers "did anything like that fall inside this
+        # idle span?", which the meeting question must refuse (record_interruption).
+        self._last_interruption_ts: Optional[datetime] = None
         # Most recent instant an engagement context (call / mic meeting / dev
         # session) was observed active. The AFK stream backdates idle to the
         # last real INPUT, so a pause entered right after a hands-off meeting
@@ -84,7 +89,7 @@ class IdleManager:
         with self._state_lock:
             was_paused = self._idle_paused
             idle_start = self._idle_start
-            last_wake = self._last_wake_ts
+            interrupted = self._interrupted_since(idle_start)
             self._idle_paused = False
             self._idle_start = None
         # The span's end is frozen ONCE, so idle_time and the question cover
@@ -93,15 +98,29 @@ class IdleManager:
         end = datetime.now(timezone.utc)
         if was_paused and send_event and idle_start:
             self.sync_engine.send_idle_event(idle_start, end)
-            if person_returned and not (last_wake is not None and last_wake > idle_start):
-                self._offer_meeting_question(idle_start, end)
+            if person_returned:
+                self._offer_meeting_question(idle_start, end, interrupted)
         if was_paused and self._on_idle_pause:
             self._on_idle_pause(False)
 
-    def _offer_meeting_question(self, start: datetime, end: datetime) -> None:
-        """Hand a finished idle span to the meeting question. A wake inside the
-        span (a sleep fell in it) never reaches here. Any failure is swallowed:
-        the question is an extra, it must never break resuming."""
+    def _interrupted_since(self, idle_start: Optional[datetime]) -> bool:
+        """True when a sleep, wake, lock, unlock or display change was recorded
+        after ``idle_start``. Caller holds _state_lock."""
+        if idle_start is None:
+            return False
+        return any(
+            ts is not None and ts > idle_start
+            for ts in (self._last_wake_ts, self._last_interruption_ts)
+        )
+
+    def _offer_meeting_question(
+        self, start: datetime, end: datetime, interrupted: bool = False
+    ) -> None:
+        """Hand a finished idle span to the meeting question. A span with a
+        sleep, lock or display-off inside it is never asked about (the person
+        was not necessarily at the machine, and the span is not one stretch of
+        Teams). Any failure is swallowed: the question is an extra, it must never
+        break resuming."""
         question = self._meeting_question
         if question is None:
             return
@@ -111,9 +130,22 @@ class IdleManager:
             except Exception as e:
                 logger.debug("front-window lookup failed: %s", e)
                 front_was_teams = False
+            if front_was_teams and interrupted:
+                logger.info(
+                    "meeting question not asked: a sleep, lock or display-off fell inside the span"
+                )
+                return
             question.offer(start, end, front_was_teams)
         except Exception as e:
             logger.warning("meeting question offer failed: %s", e)
+
+    def record_interruption(self, when: Optional[datetime] = None) -> None:
+        """Note a system sleep/wake, screen lock/unlock or display off/on. Called
+        by SystemEventHandler for EVERY such event, including the ones that
+        return early, because an idle span containing any of them must never be
+        asked about. Idle spans themselves are untouched (see record_wake)."""
+        with self._state_lock:
+            self._last_interruption_ts = when or datetime.now(timezone.utc)
 
     def record_wake(self, wake_ts: Optional[datetime] = None) -> None:
         """Record the most recent system-wake instant.

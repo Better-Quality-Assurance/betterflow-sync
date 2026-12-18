@@ -130,8 +130,17 @@ class SystemEventHandler:
         # Update handler reference (set after construction)
         self.update_handler = None
 
+    def _note_interruption(self) -> None:
+        try:
+            self.coordinator.record_interruption()
+        except Exception as e:  # the idle bookkeeping must never break a sleep/lock
+            logger.debug("record_interruption failed: %s", e)
+
     def on_system_sleep(self) -> None:
         """Handle system sleep / lid close."""
+        # An idle span containing a sleep, lock or display change is never asked
+        # about ("Were you in a meeting?"); record BEFORE any early return.
+        self._note_interruption()
         with self._pause_state_lock:
             if self._legacy_display_sleep == "asleep" and self._sleep_start is not None:
                 # Legacy (gate-off) dedup: a display-off already ran the
@@ -246,6 +255,9 @@ class SystemEventHandler:
 
     def on_system_wake(self) -> None:
         """Handle system wake from sleep."""
+        # An idle span containing a sleep, lock or display change is never asked
+        # about ("Were you in a meeting?"); record BEFORE any early return.
+        self._note_interruption()
         with self._pause_state_lock:
             if self._legacy_display_sleep == "woken":
                 # Legacy (gate-off) dedup: the display wake already ran the
@@ -338,6 +350,9 @@ class SystemEventHandler:
         sleep. Gate on: no credit while the display is off; the span is
         uploaded as lock_time when it ends (see _display_off_start).
         """
+        # An idle span containing a sleep, lock or display change is never asked
+        # about ("Were you in a meeting?"); record BEFORE any early return.
+        self._note_interruption()
         if not self.sync_engine.config.capabilities.lock_time:
             with self._pause_state_lock:
                 if self._sleep_start is not None:
@@ -371,6 +386,9 @@ class SystemEventHandler:
         real lock arrived meanwhile (then the unlock closes it) or a real
         sleep already flushed it (then the system wake resumed).
         """
+        # An idle span containing a sleep, lock or display change is never asked
+        # about ("Were you in a meeting?"); record BEFORE any early return.
+        self._note_interruption()
         with self._pause_state_lock:
             legacy = self._legacy_display_sleep
             if legacy == "woken":
@@ -472,6 +490,9 @@ class SystemEventHandler:
 
     def on_screen_lock(self) -> None:
         """Handle screen lock - treat as AFK."""
+        # An idle span containing a sleep, lock or display change is never asked
+        # about ("Were you in a meeting?"); record BEFORE any early return.
+        self._note_interruption()
         with self._pause_state_lock:
             self._pre_lock_private = self.sync_engine.is_private
             # Record the lock span start for later upload as a lock_time
@@ -507,6 +528,9 @@ class SystemEventHandler:
 
     def on_screen_unlock(self) -> None:
         """Handle screen unlock - resume tracking."""
+        # An idle span containing a sleep, lock or display change is never asked
+        # about ("Were you in a meeting?"); record BEFORE any early return.
+        self._note_interruption()
         try:
             from .main import _day_greeting
         except ImportError:
