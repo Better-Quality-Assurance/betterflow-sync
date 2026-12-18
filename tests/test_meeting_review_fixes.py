@@ -339,6 +339,18 @@ class TestWorkingHoursClip:
         wait_dialog()
         assert asked == []
 
+    def test_the_production_wiring_reads_the_schedule_live(self, tmp_path):
+        """create_meeting_question must not capture a bound method of the
+        working-hours object that update_from_server later replaces."""
+        from src.meeting_confirm import create_meeting_question
+
+        eng, mgr, asked, cfg, bf = make_rig(tmp_path)
+        question = create_meeting_question(eng, cfg, lambda: (True, None))
+        late = datetime(2026, 12, 18, 17, 0, tzinfo=timezone.utc)  # 19:00 local
+        assert question._clip(late, late + timedelta(hours=1)) == (late, late + timedelta(hours=1))
+        cfg.working_hours = WorkingHoursConfig(enforced=True, known=True, work_end="18:00")
+        assert question._clip(late, late + timedelta(hours=1)) is None
+
     def test_send_meeting_confirmed_uses_the_shared_rule(self, tmp_path):
         """Delete the end clamp from the sender and this goes red."""
         eng, mgr, asked, cfg, bf = make_rig(tmp_path, enforced=True, work_end="18:00")
