@@ -18,6 +18,7 @@ try:
         TOO_NEW_REASON,
         ClockDecision,
         Verdict,
+        corrected_copy,
         parse_event_timestamp,
         was_rejected_too_new,
     )
@@ -28,6 +29,7 @@ except ImportError:
         TOO_NEW_REASON,
         ClockDecision,
         Verdict,
+        corrected_copy,
         parse_event_timestamp,
         was_rejected_too_new,
     )
@@ -37,6 +39,7 @@ __all__ = [
     "QueuedEvent",
     "is_event_storable",
     "is_permanently_unstorable",
+    "storable_after_clock_correction",
     "normalized_project_id",
     "MAX_EVENT_DURATION_SECONDS",
     "EVENT_RETENTION_DAYS",
@@ -189,6 +192,41 @@ def is_event_storable(ev: object, *, stale_cutoff: datetime) -> bool:
         return 0 <= duration <= MAX_EVENT_DURATION_SECONDS
     # Missing/non-numeric duration: not our call to evict — leave it to the server.
     return True
+
+
+def storable_after_clock_correction(
+    ev: object,
+    last_error: Optional[str],
+    *,
+    stale_cutoff: datetime,
+    clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]],
+) -> tuple[bool, object]:
+    """``is_event_storable`` judged at the time the row will be SENT at.
+
+    A row recorded under a wrong computer clock is delivered at its corrected
+    time (``ClockDecision.CORRECT``), so its age is the corrected age: a clock
+    that was 8 days behind makes a fresh row look 8 days old, and evicting it
+    on the recorded time loses it before the correction applies (#336).
+
+    ONE rule, not a second copy: the row is put to the same ``clock_guard``
+    (``SyncEngine._clock_decision_for_row``) the send path and the dead-letter
+    replay use. Only a CORRECT verdict changes the answer; any other verdict,
+    or no guard, keeps the as-recorded judgement (a row the ledger cannot
+    place is evicted exactly as before). Asked only when the as-recorded
+    check fails, so a storable row never costs a ledger lookup.
+
+    Returns ``(storable, event_as_judged)``; the second item is the corrected
+    copy when a correction applied, else ``ev`` itself.
+    """
+    if is_event_storable(ev, stale_cutoff=stale_cutoff):
+        return True, ev
+    if clock_guard is None or not isinstance(ev, dict):
+        return False, ev
+    decision = clock_guard(ev, last_error)
+    if decision.verdict is not Verdict.CORRECT:
+        return False, ev
+    corrected = corrected_copy(ev, decision.offset)
+    return is_event_storable(corrected, stale_cutoff=stale_cutoff), corrected
 
 
 def normalized_project_id(value: object) -> Optional[int]:
@@ -968,6 +1006,7 @@ class OfflineQueue:
         *,
         now: Optional[datetime] = None,
         stale_after_days: int = EVENT_RETENTION_DAYS,
+        clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]] = None,
     ) -> dict:
         """Summarize events at/over the retry ceiling that remove_failed() is
         about to drop. Read-only — does NOT delete.
@@ -1032,7 +1071,9 @@ class OfflineQueue:
                 timestamps.append(str(ts))
             # A drop is real loss only if the event was actually storable — same
             # classifier the eviction path uses, so the two never disagree.
-            if is_event_storable(ev, stale_cutoff=stale_cutoff):
+            if storable_after_clock_correction(
+                ev, row[1], stale_cutoff=stale_cutoff, clock_guard=clock_guard,
+            )[0]:
                 real_loss += 1
             else:
                 unstorable += 1
@@ -1227,6 +1268,7 @@ class OfflineQueue:
         now: Optional[datetime] = None,
         stale_after_days: int = EVENT_RETENTION_DAYS,
         last_error: Optional[str] = None,
+        clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]] = None,
     ) -> dict:
         """Move events the server can NEVER accept out of the active queue and
         into ``dead_letter_events`` BEFORE they are batched with storable events.
@@ -1262,6 +1304,10 @@ class OfflineQueue:
         evicted here can only be over-long-duration — real activity the server
         rejected for size — so it counts as ``real_loss`` and the caller warns.
         All zero/empty when the queue holds nothing unstorable.
+
+        ``clock_guard`` (#336): age is judged at the time the row will be sent
+        (see ``storable_after_clock_correction``), so a row the clock ledger
+        will CORRECT is not evicted for the age of its wrong recorded time.
 
         ``now`` is injectable for deterministic tests (defaults to UTC now).
         """
@@ -1313,7 +1359,10 @@ class OfflineQueue:
                 except (json.JSONDecodeError, TypeError):
                     # Unparseable payload → can never be stored → evict it.
                     ev = None
-                if is_event_storable(ev, stale_cutoff=stale_cutoff):
+                if storable_after_clock_correction(
+                    ev, row_error, stale_cutoff=stale_cutoff,
+                    clock_guard=clock_guard,
+                )[0]:
                     continue
                 bucket_id = ev.get("bucket_id") if ev else None
                 ts = ev.get("timestamp") if ev else None
@@ -1778,7 +1827,11 @@ class OfflineQueue:
                     # healthy neighbours to the drop ceiling; the re-eviction
                     # restamped ``dropped_at``, restarting the cooldown, so the
                     # loop repeated every 30 min for the full retention window.
-                    if not is_event_storable(ev, stale_cutoff=stale_cutoff):
+                    storable, judged = storable_after_clock_correction(
+                        ev, row[4], stale_cutoff=stale_cutoff,
+                        clock_guard=clock_guard,
+                    )
+                    if not storable:
                         # Mark - never delete - a row the server can never
                         # accept again, so it leaves the candidate ordering
                         # instead of holding its slot forever.
@@ -1803,7 +1856,7 @@ class OfflineQueue:
                         # shrink the window for a SKIP (reversible), and must
                         # not thereby widen a durable mark.
                         if is_permanently_unstorable(
-                            ev, terminal_cutoff=terminal_cutoff
+                            judged, terminal_cutoff=terminal_cutoff
                         ):
                             terminal_ids.append(dead_id)
                         continue

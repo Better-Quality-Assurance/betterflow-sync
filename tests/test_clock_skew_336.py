@@ -1037,3 +1037,285 @@ def test_a_clock_jumping_days_ahead_never_ages_good_events_into_a_hold():
     ledger.observe()
     decision = ledger.decide(ev)
     assert decision.verdict is not Verdict.HOLD, decision
+
+
+# -- 6. review round 2: restart-offline hold, and eviction before correction --
+
+_T0 = 1_800_000_000.0
+
+
+class _Rig:
+    """A ClockLedger on a fake wall and monotonic clock. ``off`` is the
+    server's time minus the computer's (negative = computer ahead)."""
+
+    def __init__(self, persisted=None):
+        self.wall = [_T0]
+        self.mono = [1000.0]
+        self.off = 0.0
+        self.saved: dict = {}
+        self.new_ledger(persisted)
+
+    def new_ledger(self, persisted=None):
+        from src.sync.clock_skew import ClockLedger
+
+        self.ledger = ClockLedger(
+            persisted=persisted,
+            store=lambda p: self.saved.__setitem__("p", p),
+            wall=lambda: self.wall[0], mono=lambda: self.mono[0],
+        )
+
+    def tick(self, seconds, sleep=False):
+        self.wall[0] += seconds
+        self.mono[0] += 0 if sleep else seconds
+
+    def read(self):
+        w = self.wall[0]
+        self.ledger.record_measurement(
+            w + self.off, request_started=w - 0.1, response_received=w)
+
+    def ev(self, eid, at, duration=5.0):
+        return _event(eid, datetime.fromtimestamp(at, tz=timezone.utc), duration)
+
+
+def _skew_episode_then_restart_offline(skewed_just_before: bool) -> tuple:
+    """Clock 1h ahead, fixed (a skewed segment stays 8 days), two days pass,
+    the agent restarts OFFLINE, records an event, the lid closes, and it comes
+    back online with two readings. Returns (rig, event recorded offline).
+    ``skewed_just_before``: no healthy segment between the episode and the
+    restart (the clock is fixed while the agent is off)."""
+    r = _Rig()
+    r.off = -3600.0
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    if not skewed_just_before:
+        r.tick(-3600 + 30); r.ledger.observe(); r.off = 0.0
+        r.tick(30); r.read(); r.tick(30); r.read(); r.ledger.observe()
+    r.tick(2 * 86400)
+    r.mono[0] = 50.0                       # reboot
+    r.new_ledger(r.saved["p"])
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("offline", r.wall[0] - 100)
+    r.off = 0.0
+    r.tick(3600, sleep=True); r.ledger.observe()   # lid closed
+    r.tick(30); r.read(); r.tick(30); r.read()
+    return r, ev
+
+
+def test_offline_restart_after_a_skew_episode_does_not_hold_good_events():
+    """Important 1. The skew was fixed days ago and measured right on both
+    sides of the unmeasured run: it is not held as 'never confirmed'."""
+    from src.sync.clock_skew import Verdict
+
+    r, ev = _skew_episode_then_restart_offline(skewed_just_before=False)
+    decision = r.ledger.decide(ev)
+    assert decision.verdict is Verdict.PASS, decision
+
+
+def test_healthy_restart_with_no_skew_history_still_passes():
+    """The reviewer's control: the same sequence without the episode."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.tick(30); r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.ledger.observe(); r.tick(2 * 86400); r.mono[0] = 50.0
+    r.new_ledger(r.saved["p"])
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("offline", r.wall[0] - 100)
+    r.tick(3600, sleep=True); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(ev).verdict is Verdict.PASS
+
+
+def test_unmeasured_run_straight_after_a_skewed_segment_is_still_held():
+    """Real evidence keeps the hold: the nearest measured segment BEFORE the
+    unmeasured run was skewed, and nobody knows when it was fixed."""
+    from src.sync.clock_skew import Verdict
+
+    r, ev = _skew_episode_then_restart_offline(skewed_just_before=True)
+    decision = r.ledger.decide(ev)
+    assert decision.verdict is Verdict.HOLD, decision
+
+
+def test_unmeasured_run_before_a_skewed_segment_is_still_held():
+    """Same, the other side: the next measured segment reads skewed."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    # an old skew episode keeps the device suspect
+    r.off = -3600.0; r.tick(30); r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.off = 0.0; r.tick(-3600 + 30); r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.ledger.observe(); r.tick(86400); r.mono[0] = 50.0
+    r.new_ledger(r.saved["p"])
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("offline", r.wall[0] - 100)
+    r.off = -7200.0                              # next run's clock is 2h ahead
+    r.tick(3600, sleep=True); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(ev).verdict is Verdict.HOLD
+
+
+def test_a_server_too_new_refusal_still_holds_an_unmeasured_run():
+    from src.sync.clock_skew import Verdict
+
+    r, ev = _skew_episode_then_restart_offline(skewed_just_before=False)
+    decision = r.ledger.decide(ev, prior_too_new=True)
+    assert decision.verdict is Verdict.HOLD, decision
+
+
+def _clock_set_forward_eight_days():
+    """Computer 8 days BEHIND, offset +8d stable, one event recorded, then the
+    clock is fixed (wall jumps +8d) and the new segment reads offset 0."""
+    day8 = 8 * 86400.0
+    r = _Rig()
+    r.wall[0] = _T0 - day8
+    r.off = day8
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    ev = r.ev("late", r.wall[0] - 20, duration=10)
+    r.tick(30); r.ledger.observe()
+    r.wall[0] += day8; r.mono[0] += 30; r.ledger.observe(); r.off = 0.0
+    r.tick(30); r.read(); r.tick(30); r.read()
+    return r, ev
+
+
+def _now(r):
+    return datetime.fromtimestamp(r.wall[0], tz=timezone.utc)
+
+
+def test_a_row_the_ledger_will_correct_is_not_evicted_for_its_recorded_age():
+    """Important 2. Recorded 8 days ago by the wrong clock, it is fresh once
+    corrected: eviction asks the same ledger decision the send path uses."""
+    from src.sync.clock_skew import Verdict
+
+    r, ev = _clock_set_forward_eight_days()
+    assert r.ledger.decide(ev).verdict is Verdict.CORRECT
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(
+        now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e),
+    )
+    assert out["count"] == 0 and q.size() == 1, out
+
+
+def test_a_row_the_ledger_cannot_place_is_still_evicted_for_its_age():
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    r, ev = _clock_set_forward_eight_days()
+    for decision in (ClockDecision(Verdict.PASS), ClockDecision(Verdict.DEFER, reason="x")):
+        q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+        q.enqueue([ev])
+        out = q.evict_unstorable(now=_now(r), clock_guard=lambda e, err: decision)
+        assert out["count"] == 1 and q.size() == 0, (decision, out)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    assert q.evict_unstorable(now=_now(r))["count"] == 1   # no guard: as before
+
+
+def test_a_corrected_row_that_is_still_too_old_is_evicted():
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    r, ev = _clock_set_forward_eight_days()
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(
+        now=_now(r), clock_guard=lambda e, err: ClockDecision(Verdict.CORRECT, offset=60.0))
+    assert out["count"] == 1
+
+
+def test_the_drain_evicts_with_the_clock_decision_of_the_send_path():
+    """_process_queue hands the engine's own per-row clock decision to the
+    eviction, so a correctable row survives the cycle's eviction step."""
+    import inspect
+    from src.sync import sync_engine
+
+    seen = {}
+    with tempfile.TemporaryDirectory() as d:
+        engine = _engine(Path(d))
+        real = engine.queue.evict_unstorable
+
+        def spy(**kw):
+            seen.update(kw)
+            return real(**kw)
+
+        engine.queue.evict_unstorable = spy
+        _drain(engine)
+    assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
+
+
+def test_dead_letter_replay_judges_age_at_the_corrected_time():
+    """The replay's storability check uses the same corrected time, so a row
+    already evicted by the old rule comes back and is corrected at send."""
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    r, ev = _clock_set_forward_eight_days()
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, ev, "boom")
+    stats = q.requeue_storable_dead_letter(
+        now=_now(r) + timedelta(hours=3), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e),
+    )
+    assert stats["requeued"] == 1 and q.size() == 1, stats
+
+
+def test_replay_does_not_mark_a_correctable_row_terminal_on_its_recorded_age():
+    """Recorded 20 days ago (past the terminal mark), 10 days old once
+    corrected: unstorable for now, but not permanently."""
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    now = datetime.now(timezone.utc)
+    ev = _event("old", now - timedelta(days=20))
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, ev, "boom")
+    q.requeue_storable_dead_letter(
+        now=now, min_dead_age_seconds=0,
+        clock_guard=lambda e, err: ClockDecision(Verdict.CORRECT, offset=10 * 86400.0),
+    )
+    assert _terminal(q)[0][0] == 0, "marked terminal on the wrong clock's age"
+
+
+def test_unmeasured_run_ended_by_a_clock_set_back_is_held_despite_healthy_neighbours():
+    """A clock that ran ahead while the agent was offline and was pulled back
+    by a time sync leaves healthy readings on both sides of the run, but a
+    backward jump cannot be a sleep: the hold stays."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.off = -3600.0; r.tick(30); r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.off = 0.0; r.tick(-3600 + 30); r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.ledger.observe(); r.tick(86400); r.mono[0] = 50.0
+    r.new_ledger(r.saved["p"])
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("offline", r.wall[0] - 100)          # recorded 1h ahead of true time
+    r.tick(-3600 + 30); r.ledger.observe()          # time sync pulls it back
+    r.tick(30); r.read(); r.tick(30); r.read()
+    decision = r.ledger.decide(ev)
+    assert decision.verdict is Verdict.HOLD, decision
+
+
+def test_a_stuck_head_batch_of_correctable_rows_is_not_shed_as_unstorable():
+    """_batch_has_storable_activity decides whether a stuck head batch is shed
+    toward the drop; a batch the ledger will correct is live activity."""
+    r, ev = _clock_set_forward_eight_days()
+    with tempfile.TemporaryDirectory() as d:
+        engine = _engine(Path(d))
+        engine._clock = r.ledger
+        assert engine._batch_has_storable_activity([ev], now=_now(r)) is True
+        assert engine._batch_has_storable_activity(
+            [dict(ev, bucket_id="")], now=_now(r)) is False
+
+
+def test_the_drop_report_does_not_count_a_correctable_row_as_unstorable():
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    now = datetime.now(timezone.utc)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([_event("old", now - timedelta(days=10))])
+    ids = [x.id for x in q.dequeue(batch_size=10)]
+    for _ in range(5):
+        q.increment_retry(ids, "boom")
+    plain = q.failed_event_summary(max_retries=5, now=now)
+    guarded = q.failed_event_summary(
+        max_retries=5, now=now,
+        clock_guard=lambda e, err: ClockDecision(Verdict.CORRECT, offset=9 * 86400.0))
+    assert plain["real_loss_count"] == 0 and guarded["real_loss_count"] == 1

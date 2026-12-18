@@ -63,6 +63,7 @@ try:
         MAX_EVENT_DURATION_SECONDS,
         _MAX_LAST_ERROR_CHARS,
         is_event_storable,
+        storable_after_clock_correction,
         normalized_project_id,
     )
 except ImportError:
@@ -99,6 +100,7 @@ except ImportError:
         MAX_EVENT_DURATION_SECONDS,
         _MAX_LAST_ERROR_CHARS,
         is_event_storable,
+        storable_after_clock_correction,
         normalized_project_id,
     )
 
@@ -4868,7 +4870,8 @@ class SyncEngine:
         # They're MOVED to dead_letter (preserved) and reported at info (benign
         # flush), never as real loss.
         evicted = self.queue.evict_unstorable(
-            last_error="unstorable (no bucket / past retention) — evicted before batching"
+            last_error="unstorable (no bucket / past retention) — evicted before batching",
+            clock_guard=self._clock_decision_for_row,
         )
         if evicted.get("count", 0) > 0:
             self._report_dropped_events(evicted)
@@ -4879,7 +4882,9 @@ class SyncEngine:
         # rejection (out-of-range timestamp, server validation), i.e. real
         # activity we are about to lose. Report it instead of dropping silently
         # (the blindness that hid prior data loss for days).
-        drop_summary = self.queue.failed_event_summary(max_retries=5)
+        drop_summary = self.queue.failed_event_summary(
+            max_retries=5, clock_guard=self._clock_decision_for_row,
+        )
         if drop_summary.get("count", 0) > 0:
             self._report_dropped_events(drop_summary)
         # Moves (does NOT hard-delete) exhausted events to the dead-letter table
@@ -5209,7 +5214,16 @@ class SyncEngine:
         # ONE definition of the window, imported — not a local literal that
         # silently drifts from the queue's eviction/replay pair.
         cutoff = now - timedelta(days=EVENT_RETENTION_DAYS)
-        return any(is_event_storable(ev, stale_cutoff=cutoff) for ev in events)
+        # Judged at the time each event will be SENT at (#336): a row the
+        # clock ledger will correct is live activity, not shed poison. The
+        # same decision the send path makes, via the shared helper.
+        return any(
+            storable_after_clock_correction(
+                ev, None, stale_cutoff=cutoff,
+                clock_guard=self._clock_decision_for_row,
+            )[0]
+            for ev in events
+        )
 
     def _apply_queue_backoff(self) -> None:
         """Apply exponential backoff for queue processing failures."""

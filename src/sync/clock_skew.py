@@ -195,6 +195,10 @@ class _Segment:
     unusable: int = 0
     #: This run already asked for a reading before sending (measure first).
     reading_requested: bool = False
+    #: The wall-clock jump (seconds, negative = set back) that closed this
+    #: segment by_step, or None when it was not closed by a step (or the
+    #: state was saved before this was recorded).
+    closing_step: Optional[float] = None
 
     def covers(self, start: float, end: float, now_wall: float) -> bool:
         if self.start - _EDGE_SLACK_SECONDS > start:
@@ -236,6 +240,7 @@ class _Segment:
             "confirmations": self.confirmations,
             "by_step": self.by_step,
             "by_split": self.by_split,
+            "closing_step": self.closing_step,
             # Persisted so a segment trusted on its single reading (the
             # unusable-readings bound) is still trusted after a restart.
             "unusable": self.unusable,
@@ -338,13 +343,15 @@ class ClockLedger:
                 by_step = bool(item.get("by_step"))
                 unusable = int(item.get("unusable") or 0)
                 by_split = bool(item.get("by_split"))
+                closing = item.get("closing_step")
+                closing = None if closing is None else float(closing)
             except (KeyError, TypeError, ValueError):
                 continue
             # Every persisted segment is closed: the process that owned it is
             # gone, so nothing more can be recorded under it by that process.
             segments.append(_Segment(
                 start, end, offset, confirmations, by_step,
-                unusable=unusable, by_split=by_split,
+                unusable=unusable, by_split=by_split, closing_step=closing,
             ))
         self._segments = segments
         self._trim_locked()
@@ -416,6 +423,7 @@ class ClockLedger:
             # held) rather than fall between the two.
             self._open.end = (self._last_wall or w) + gap
             self._open.by_step = True
+            self._open.closing_step = drift
             self._open = _Segment(start=w - gap, end=None, after_step=True)
             self._segments.append(self._open)
             self._trim_locked()
@@ -602,6 +610,41 @@ class ClockLedger:
                 return True
         return False
 
+    def _unmeasured_among_healthy_neighbours_locked(self, seg: _Segment) -> bool:
+        """``seg`` is a closed segment that never got a reading, it ended in a
+        forward jump (consistent with a sleep), and the nearest MEASURED
+        segment on each side (one on each side is required) confirmed a right
+        clock. Then nothing shows it was wrong. Only the
+        current open segment is covered elsewhere (``unmeasurable``)."""
+        if seg is self._open or seg.end is None or seg.offset is not None:
+            return False
+        if seg.closing_step is None or seg.closing_step < 0:
+            # Closed by a clock SET BACK (or by nothing we recorded): a
+            # backward jump cannot be a sleep, so it is real evidence the
+            # clock was moved, e.g. it ran ahead while offline and a time
+            # sync pulled it back. Held. A FORWARD jump is read as a sleep;
+            # it could also be a clock that ran behind and was fixed, which
+            # no reading here can tell apart (accepted: the same exposure a
+            # device with no skew history already has).
+            return False
+        try:
+            i = self._segments.index(seg)
+        except ValueError:
+            return False
+
+        def nearest(rng) -> Optional[_Segment]:
+            for j in rng:
+                if self._segments[j].offset is not None:
+                    return self._segments[j]
+            return None
+
+        before = nearest(range(i - 1, -1, -1))
+        after = nearest(range(i + 1, len(self._segments)))
+        return all(
+            n is not None and n.stable and not is_skewed_offset(n.offset)
+            for n in (before, after)
+        )
+
     def _gap_owner_locked(self, start: float) -> Optional[_Segment]:
         """The clock setting an UNCOVERED event was recorded under, when only
         one fits. An event between two measured settings A and B (the agent
@@ -707,6 +750,22 @@ class ClockLedger:
             ):
                 # Recorded under a setting the heartbeat cannot measure: as
                 # before #336 (the bound on waiting), whatever happened before.
+                suspect = False
+            if (
+                suspect
+                and owner is not None
+                and not prior_too_new
+                and self._unmeasured_among_healthy_neighbours_locked(owner)
+            ):
+                # An unmeasured CLOSED segment (a run that restarted offline,
+                # then ended at a lid close) is held only on real evidence
+                # that THIS stretch ran under a wrong clock. Skew somewhere
+                # else on the device in the last 8 days is not that evidence:
+                # the nearest measured segments on both sides read right, so
+                # it is handled as it would be on a device with no history
+                # (sent as recorded). A skewed neighbour, a neighbour that
+                # was never measured, or a server "too_new" refusal keeps the
+                # hold or wait.
                 suspect = False
             if suspect:
                 if owner is not None:
