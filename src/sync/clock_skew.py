@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -73,6 +74,13 @@ STEP_THRESHOLD_SECONDS = 120.0
 #: setting. Well below STEP_THRESHOLD_SECONDS, so two segments with
 #: "agreeing" offsets cannot be separated by a real clock change.
 AGREEMENT_SECONDS = 60.0
+
+#: How far the wall clock may move against the sleep-INCLUSIVE monotonic
+#: clock across a jump that is still called a sleep. Both advance together
+#: while asleep; only a few seconds of slew or wake-time rounding separate
+#: them. Deliberately NOT AGREEMENT_SECONDS: a clock set by half a minute
+#: during a sleep must not read as "proved".
+SLEEP_PROOF_TOLERANCE_SECONDS = 5.0
 
 #: Measurements a segment needs before its offset is trusted to rewrite an
 #: event's time. One measurement could race a clock change made between the
@@ -117,6 +125,35 @@ _SHUTDOWN_TAIL_SECONDS = 300.0
 #: (internal-tool2 ``classifyTimestampRejection``). The agent records it in
 #: ``last_error`` via ``summarize_per_event_errors``.
 TOO_NEW_REASON = "too_new"
+
+
+def _platform_sleep_inclusive_clock() -> Optional[Callable[[], float]]:
+    """A monotonic clock that KEEPS COUNTING while the machine sleeps, or None
+    when this platform has none we can rely on.
+
+    ``time.monotonic()`` stops during sleep on macOS (mach_absolute_time) and
+    on Linux (CLOCK_MONOTONIC), so against the wall clock a sleep looks like a
+    forward step. These clocks do not stop: a sleep advances the wall clock
+    AND them together, a clock being SET advances the wall clock only. That
+    difference is the only thing that tells the two apart."""
+    if hasattr(time, "clock_gettime"):
+        if sys.platform == "darwin":
+            # NOT the same clock as time.monotonic() here: Python's monotonic
+            # is mach_absolute_time (time.get_clock_info), which stops in
+            # sleep, while clock_gettime(CLOCK_MONOTONIC) "will continue to
+            # increment while the system is asleep" (man clock_gettime; its
+            # sleep-exclusive twin is CLOCK_UPTIME_RAW). On Linux it is the
+            # other way round: time.monotonic is CLOCK_MONOTONIC (stops) and
+            # CLOCK_BOOTTIME counts sleep. If this ever proved wrong the cost
+            # is held events, never wrong sends.
+            return lambda: time.clock_gettime(time.CLOCK_MONOTONIC)
+        boottime = getattr(time, "CLOCK_BOOTTIME", None)
+        if boottime is not None:
+            return lambda: time.clock_gettime(boottime)
+    return None  # Windows etc.: no discriminator, so no sleep is ever proved
+
+
+_DEFAULT_CLOCK = object()
 
 
 def is_skewed_offset(offset_seconds: Optional[float]) -> bool:
@@ -199,6 +236,12 @@ class _Segment:
     #: segment by_step, or None when it was not closed by a step (or the
     #: state was saved before this was recorded).
     closing_step: Optional[float] = None
+    #: The forward jump that closed this segment was PROVED to be a sleep: the
+    #: wall clock moved against the sleep-exclusive monotonic clock but NOT
+    #: against the sleep-inclusive one, so real time passed. False when it
+    #: could not be proved (a clock step, no such clock on this platform, or
+    #: state saved before this was recorded): never read as "a sleep".
+    closed_by_sleep: bool = False
 
     def covers(self, start: float, end: float, now_wall: float) -> bool:
         if self.start - _EDGE_SLACK_SECONDS > start:
@@ -241,6 +284,7 @@ class _Segment:
             "by_step": self.by_step,
             "by_split": self.by_split,
             "closing_step": self.closing_step,
+            "closed_by_sleep": self.closed_by_sleep,
             # Persisted so a segment trusted on its single reading (the
             # unusable-readings bound) is still trusted after a restart.
             "unusable": self.unusable,
@@ -290,11 +334,21 @@ class ClockLedger:
         store: Optional[Callable[[str], None]] = None,
         wall: Callable[[], float] = time.time,
         mono: Callable[[], float] = time.monotonic,
+        sleep_inclusive: object = _DEFAULT_CLOCK,
     ) -> None:
         self._lock = threading.Lock()
         self._wall = wall
         self._mono = mono
         self._store = store
+        # The sleep discriminator. Only the real clocks have a real
+        # sleep-inclusive partner; with a substituted wall or monotonic clock
+        # (tests) the caller must supply its own, else none: a pair of clocks
+        # that do not belong together would invent sleeps.
+        if sleep_inclusive is _DEFAULT_CLOCK:
+            real = wall is time.time and mono is time.monotonic
+            sleep_inclusive = _platform_sleep_inclusive_clock() if real else None
+        self._cont: Optional[Callable[[], float]] = sleep_inclusive  # type: ignore[assignment]
+        self._anchor_cont: Optional[float] = None  # wall - sleep-inclusive clock
         # A skewed segment trimmed off the list still makes the device
         # suspect until this time (epoch, its end + EVIDENCE_WINDOW_SECONDS),
         # so events it covered are held, never sent as recorded.
@@ -345,6 +399,7 @@ class ClockLedger:
                 by_split = bool(item.get("by_split"))
                 closing = item.get("closing_step")
                 closing = None if closing is None else float(closing)
+                by_sleep = item.get("closed_by_sleep") is True
             except (KeyError, TypeError, ValueError):
                 continue
             # Every persisted segment is closed: the process that owned it is
@@ -352,6 +407,7 @@ class ClockLedger:
             segments.append(_Segment(
                 start, end, offset, confirmations, by_step,
                 unusable=unusable, by_split=by_split, closing_step=closing,
+                closed_by_sleep=by_sleep,
             ))
         self._segments = segments
         self._trim_locked()
@@ -405,11 +461,12 @@ class ClockLedger:
 
     def _observe_locked(self) -> Optional[float]:
         w, m = self._wall(), self._mono()
+        c = self._read_cont_locked()
         if self._anchor is None or self._open is None:
             self._open = _Segment(start=w, end=None)
             self._segments.append(self._open)
             self._trim_locked()
-            self._remember_locked(w, m)
+            self._remember_locked(w, m, c)
             return None
         gap = max(0.0, m - (self._last_mono or m))
         drift = (w - m) - self._anchor
@@ -424,6 +481,17 @@ class ClockLedger:
             self._open.end = (self._last_wall or w) + gap
             self._open.by_step = True
             self._open.closing_step = drift
+            # A sleep moves the wall clock and the sleep-inclusive clock
+            # together (w - c unchanged); a clock being set moves the wall
+            # clock alone. Observed HERE, in this process, at the moment of
+            # the jump: nothing carries across a restart, so a jump seen
+            # without both readings proves nothing.
+            self._open.closed_by_sleep = (
+                drift > 0
+                and c is not None
+                and self._anchor_cont is not None
+                and abs((w - c) - self._anchor_cont) <= SLEEP_PROOF_TOLERANCE_SECONDS
+            )
             self._open = _Segment(start=w - gap, end=None, after_step=True)
             self._segments.append(self._open)
             self._trim_locked()
@@ -434,10 +502,20 @@ class ClockLedger:
                 "the server before trusting its timestamps",
                 "back" if drift < 0 else "forward (or the machine slept)", abs(drift),
             )
-        self._remember_locked(w, m)
+        self._remember_locked(w, m, c)
         return step
 
-    def _remember_locked(self, w: float, m: float) -> None:
+    def _read_cont_locked(self) -> Optional[float]:
+        if self._cont is None:
+            return None
+        try:
+            return float(self._cont())
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Clock ledger: sleep-inclusive clock unreadable (%s)", e)
+            return None
+
+    def _remember_locked(self, w: float, m: float, c: Optional[float] = None) -> None:
+        self._anchor_cont = None if c is None else w - c
         self._anchor = w - m
         self._last_wall = w
         self._last_mono = m
@@ -612,20 +690,33 @@ class ClockLedger:
 
     def _unmeasured_among_healthy_neighbours_locked(self, seg: _Segment) -> bool:
         """``seg`` is a closed segment that never got a reading, it ended in a
-        forward jump (consistent with a sleep), and the nearest MEASURED
-        segment on each side (one on each side is required) confirmed a right
-        clock. Then nothing shows it was wrong. Only the
-        current open segment is covered elsewhere (``unmeasurable``)."""
+        forward jump PROVED to be a sleep, and the nearest MEASURED segment on
+        each side (one on each side is required) confirmed a right clock.
+        Then nothing shows it was wrong. Only the current open segment is
+        covered elsewhere (``unmeasurable``).
+
+        Why "proved": a forward jump has two causes that look identical in
+        the wall clock. (a) The machine slept: time really passed and the
+        clock was right throughout. (b) The clock RAN BEHIND while the agent
+        was offline and NTP stepped it forward (or it was set back and later
+        fixed forward): events recorded in it carry the wrong time and would
+        go out early, possibly on the wrong day. Only a sleep-inclusive
+        monotonic clock separates them (see ``_platform_sleep_inclusive_clock``)
+        and it only works within one process, so the evidence is recorded on
+        the segment when the jump is seen (``closed_by_sleep``) and persisted.
+
+        Trade-off: where the proof is missing (a restart between the jump and
+        its observation, a platform without such a clock, state saved by an
+        older version) the segment is NOT passed, so an offline restart after
+        a skew episode can still hold good events. That is the safe
+        direction: a held hour is counted and visible, an hour sent at the
+        wrong time is not."""
         if seg is self._open or seg.end is None or seg.offset is not None:
             return False
-        if seg.closing_step is None or seg.closing_step < 0:
-            # Closed by a clock SET BACK (or by nothing we recorded): a
-            # backward jump cannot be a sleep, so it is real evidence the
-            # clock was moved, e.g. it ran ahead while offline and a time
-            # sync pulled it back. Held. A FORWARD jump is read as a sleep;
-            # it could also be a clock that ran behind and was fixed, which
-            # no reading here can tell apart (accepted: the same exposure a
-            # device with no skew history already has).
+        if not seg.closed_by_sleep:
+            # Closed by a clock SET BACK, by a forward jump that was a clock
+            # STEP, or by a jump nobody could classify: real or possible
+            # evidence the clock was moved. Held.
             return False
         try:
             i = self._segments.index(seg)

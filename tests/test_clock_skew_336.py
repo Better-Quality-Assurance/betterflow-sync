@@ -16,6 +16,7 @@ heartbeat reports. "Clock 8 days ahead" therefore means the server answers
 """
 
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -1051,6 +1052,8 @@ class _Rig:
     def __init__(self, persisted=None):
         self.wall = [_T0]
         self.mono = [1000.0]
+        self.cont = [5000.0]   # the sleep-INCLUSIVE monotonic clock
+        self.has_cont = True
         self.off = 0.0
         self.saved: dict = {}
         self.new_ledger(persisted)
@@ -1062,10 +1065,14 @@ class _Rig:
             persisted=persisted,
             store=lambda p: self.saved.__setitem__("p", p),
             wall=lambda: self.wall[0], mono=lambda: self.mono[0],
+            sleep_inclusive=(lambda: self.cont[0]) if self.has_cont else None,
         )
 
     def tick(self, seconds, sleep=False):
+        # A sleep advances wall and the sleep-inclusive clock, not mono. A
+        # clock being SET moves the wall alone (``wall[0] += n`` directly).
         self.wall[0] += seconds
+        self.cont[0] += seconds
         self.mono[0] += 0 if sleep else seconds
 
     def read(self):
@@ -1360,3 +1367,164 @@ def test_the_drop_report_in_the_drain_uses_the_engines_clock_decision():
         engine.queue.failed_event_summary = spy
         _drain(engine)
     assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
+
+
+# -- 7. review round 3: a forward jump passes only when PROVED to be a sleep --
+
+def _old_skew_episode_then_healthy(r):
+    """Clock 1h ahead then fixed (an old skew episode, so the device is
+    suspect for 8 days) followed by healthy readings, then two days pass."""
+    r.off = -3600.0
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.tick(-3600 + 30); r.ledger.observe(); r.off = 0.0
+    r.tick(30); r.read(); r.tick(30); r.read(); r.ledger.observe()
+    r.tick(2 * 86400)
+
+
+def _restart(r):
+    r.mono[0] = 50.0
+    r.cont[0] = 90.0
+    r.new_ledger(r.saved["p"])
+
+
+def test_clock_that_ran_behind_offline_then_stepped_forward_is_not_passed():
+    """The reviewer's case 1. After a skew episode the agent restarts offline
+    with the wall clock 1h BEHIND, records an event, then NTP steps the clock
+    +1h (wall only). Good readings follow on both sides. The jump is a clock
+    step, not a sleep: the event carries a time 1h early and must be held."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    _old_skew_episode_then_healthy(r)
+    r.wall[0] -= 3600                              # booted with the clock behind
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("behind", r.wall[0] - 100)
+    r.wall[0] += 3600; r.ledger.observe()          # NTP step: wall only
+    r.tick(30); r.read(); r.tick(30); r.read()
+    decision = r.ledger.decide(ev)
+    assert not decision.verdict.sends, decision
+
+
+def test_clock_set_back_then_fixed_forward_is_not_passed():
+    """The reviewer's case 2: the clock is set back 1h while the agent runs
+    offline, an event is recorded under it, and the clock is then fixed
+    forward. Same signature as a sleep; not a sleep."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    _old_skew_episode_then_healthy(r)
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    r.wall[0] -= 3600; r.ledger.observe()          # set back (wall only)
+    r.tick(300); r.ledger.observe()
+    ev = r.ev("setback", r.wall[0] - 100)
+    r.wall[0] += 3600; r.ledger.observe()          # fixed forward (wall only)
+    r.tick(30); r.read(); r.tick(30); r.read()
+    decision = r.ledger.decide(ev)
+    assert not decision.verdict.sends, decision
+
+
+def test_a_real_sleep_in_one_process_after_skew_history_still_passes():
+    """A forward jump matched by the sleep-inclusive clock IS time passing:
+    the clock was right, so the event goes out as recorded."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    _old_skew_episode_then_healthy(r)
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("slept", r.wall[0] - 100)
+    r.tick(3600, sleep=True); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read()
+    decision = r.ledger.decide(ev)
+    assert decision.verdict is Verdict.PASS, decision
+
+
+def test_the_sleep_proof_survives_a_later_restart():
+    """It is persisted on the segment: a second restart (the unmeasured run
+    ends in a sleep, and the agent restarts before it is ever read) keeps it."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    _old_skew_episode_then_healthy(r)
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("slept", r.wall[0] - 100)
+    r.tick(3600, sleep=True); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read(); r.ledger.observe()
+    _restart(r)
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(ev).verdict is Verdict.PASS
+
+
+def test_without_a_sleep_inclusive_clock_no_jump_is_passed():
+    """No discriminator on this platform: the sleep case cannot be proved, so
+    the unmeasured run is held (the safe direction)."""
+    r = _Rig()
+    r.has_cont = False
+    r.new_ledger()
+    _old_skew_episode_then_healthy(r)
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("nodisc", r.wall[0] - 100)
+    r.tick(3600, sleep=True); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert not r.ledger.decide(ev).verdict.sends
+
+
+def test_a_segment_saved_without_the_sleep_proof_is_not_passed():
+    """State saved before the proof existed (no ``closed_by_sleep`` key) is
+    never read as a sleep."""
+    import json
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    _old_skew_episode_then_healthy(r)
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("old", r.wall[0] - 100)
+    r.tick(3600, sleep=True); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read(); r.ledger.observe()
+    state = json.loads(r.saved["p"])
+    for seg in state["segments"]:
+        seg.pop("closed_by_sleep", None)
+    r.new_ledger(json.dumps(state))
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    assert not r.ledger.decide(ev).verdict.sends
+
+
+def test_the_real_platform_clock_pair_is_wired_only_for_the_real_clocks():
+    """Default construction uses a platform sleep-inclusive clock only with the
+    real wall and monotonic clocks; a substituted pair gets none."""
+    from src.sync.clock_skew import ClockLedger
+
+    assert ClockLedger(wall=lambda: 1.0)._cont is None
+
+
+def test_real_clocks_get_the_platform_sleep_inclusive_clock():
+    """Positive half: on macOS and Linux a default ledger HAS the discriminator
+    (else every real sleep would be held), and it is a real, readable clock
+    that agrees with the wall clock to within the proof tolerance's order."""
+    import sys
+    from src.sync.clock_skew import ClockLedger
+
+    if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        return
+    cont = ClockLedger()._cont
+    assert cont is not None
+    a = cont(); time.sleep(0.05); b = cont()
+    assert 0.04 <= b - a < 1.0
+
+
+def test_a_clock_set_back_a_little_during_a_sleep_is_not_proved():
+    """The wall clock moved 30s against the sleep-inclusive one: that is a
+    clock change inside the jump, not a pure sleep."""
+    r = _Rig()
+    _old_skew_episode_then_healthy(r)
+    _restart(r)
+    r.ledger.observe(); r.tick(600); r.ledger.observe()
+    ev = r.ev("nudged", r.wall[0] - 100)
+    r.tick(3600, sleep=True); r.wall[0] -= 30; r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert not r.ledger.decide(ev).verdict.sends
