@@ -11,7 +11,8 @@ import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import urlparse
 
 try:
     from .engagement_credit import capped_credit
@@ -32,6 +33,17 @@ class CallEvent:
     call_type: str  # "native" or "browser"
 
 
+# Native Teams app names (macOS "Microsoft Teams", Windows "ms-teams"). Shared
+# with is_teams_window below: one list, so the in-call detector and the
+# "were you in a meeting?" question can never disagree on what Teams is.
+TEAMS_APP_ALIASES = ("microsoft teams", "ms-teams", "msteams", "teams")
+
+# Web Teams hosts. Matched against the PARSED host, exactly: a substring would
+# also match "teams.microsoft.com.evil.example" or a Teams address in a path.
+TEAMS_WEB_HOSTS = frozenset(
+    {"teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"}
+)
+
 # -- Native app patterns ------------------------------------------------
 # Each entry: (app-name substring aliases, title regex or None, display name).
 # Aliases cover macOS app names AND Windows/Linux process names — e.g. macOS
@@ -46,7 +58,7 @@ _NATIVE_PATTERNS: list[tuple[tuple[str, ...], Optional[re.Pattern], str]] = [
     # Zoom meetings still match the "Zoom Meeting"/"Zoom Webinar" native title
     # or the zoom.us/j/ | zoom.us/wc/ browser URL below.
     (("zoom.us", "zoom"), re.compile(r"Zoom (Meeting|Webinar)", re.IGNORECASE), "Zoom"),
-    (("microsoft teams", "ms-teams", "msteams", "teams"), re.compile(r"(Meeting|Call) with|In a call", re.IGNORECASE), "Microsoft Teams"),
+    (TEAMS_APP_ALIASES, re.compile(r"(Meeting|Call) with|In a call", re.IGNORECASE), "Microsoft Teams"),
     (("slack",), re.compile(r"Huddle", re.IGNORECASE), "Slack"),
     (("discord",), re.compile(r"Voice Connected|voice channel", re.IGNORECASE), "Discord"),
     (("facetime",), None, "FaceTime"),  # Any active FaceTime window = call
@@ -127,6 +139,28 @@ def _match_browser(url: str) -> Optional[str]:
     return None
 
 
+def _url_host(url: str) -> str:
+    """Lower-cased host of ``url`` ('' when it has none). Accepts a bare
+    "host/path" with no scheme; never raises."""
+    try:
+        text = url.strip()
+        if "//" not in text:
+            text = "//" + text
+        return (urlparse(text).hostname or "").lower()
+    except (ValueError, AttributeError):
+        return ""
+
+
+def is_teams_window(app: str, url: Optional[str]) -> bool:
+    """True when this frontmost window is Microsoft Teams: the native app, or a
+    browser on a Teams host. Reads only the app name and the URL host, never the
+    title, so hashed titles change nothing. Unknown or blank means False."""
+    app_lower = (app or "").lower()
+    if app_lower and any(_app_contains(app_lower, sub) for sub in TEAMS_APP_ALIASES):
+        return True
+    return bool(url) and _url_host(url) in TEAMS_WEB_HOSTS
+
+
 class CallDetector:
     """Detects calls from a stream of window events.
 
@@ -173,6 +207,10 @@ class CallDetector:
         # instead of vanishing the moment the state machine resets.
         self._last_call_start: Optional[datetime] = None
         self._last_call_end: Optional[datetime] = None
+        # Optional tap on EVERY window event (app, url, timestamp, duration),
+        # set by the sync engine to remember what was frontmost. This is the one
+        # place the ActivityWatch and in-process window streams both pass.
+        self.window_observer: Optional[Callable] = None
 
     def process_event(
         self,
@@ -183,6 +221,12 @@ class CallDetector:
         duration: float,
     ) -> Optional[CallEvent]:
         """Process a window event. Returns a CallEvent if a call just ended."""
+        observer = self.window_observer
+        if observer is not None:
+            try:
+                observer(app, url, timestamp, duration)
+            except Exception as e:  # a tap must never break call detection
+                logger.debug("window observer failed: %s", e)
         # Check if this event is a call
         matched_name = _match_native(app, title)
         call_type = "native" if matched_name else None
