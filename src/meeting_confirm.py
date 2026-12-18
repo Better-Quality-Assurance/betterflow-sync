@@ -6,7 +6,8 @@ A "yes" adds paid hours, so every uncertain path ends in "not counted".
 the PERSON came back (IdleManager decides that). It asks only when ALL hold:
 
 * the server switched the feature on (``capabilities.meeting_confirm``);
-* this platform has a dialog (macOS, Windows) and nobody is mid-question;
+* the question is released on this platform (macOS only for now, see
+  ``meeting_dialog.is_released``) and nobody is mid-question;
 * Teams was the front window when the stretch began (``front_was_teams``);
 * working hours leave enough of the span: it is clipped by the ONE working-hours
   rule (``WorkingHoursConfig.clip_span``) BEFORE anything else is checked, so the
@@ -56,7 +57,7 @@ class MeetingQuestion:
         clip: Callable[[datetime, datetime], Optional[tuple]],
         ask: Callable[[datetime, datetime], "meeting_dialog.DialogResult"] = meeting_dialog.ask,
         min_span_seconds: float,
-        supported: Callable[[], bool] = meeting_dialog.is_supported,
+        supported: Callable[[], bool] = meeting_dialog.is_released,
         on_failed: Optional[Callable[["meeting_dialog.DialogResult"], None]] = None,
     ) -> None:
         self._is_enabled = is_enabled
@@ -126,7 +127,7 @@ class MeetingQuestion:
         working hours FIRST, so every later check, the dialog text and the upload
         all see the same span."""
         if not self._supported():
-            return None, "no dialog on this platform"
+            return None, "not released on this platform"
         if not self._is_enabled():
             return None, "server has not enabled it"
         logged_in, who = self._session()

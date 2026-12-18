@@ -379,3 +379,28 @@ def test_macos_script_answer_format_matches_what_ask_accepts(tmp_path):
     assert no.stdout.strip() != meeting_dialog._MAC_YES_OUTPUT
     timeout = run('{button returned:"Yes, count it", gave up:true}')
     assert timeout.stdout.strip() != meeting_dialog._MAC_YES_OUTPUT
+
+
+# --- released on macOS only ------------------------------------------------
+
+
+@pytest.mark.parametrize("platform,asks", [("darwin", True), ("win32", False), ("linux", False)])
+def test_the_question_is_asked_on_macs_only(monkeypatch, platform, asks):
+    """Uses the production default, not an injected ``supported``: an eligible
+    span opens a dialog on a Mac and nowhere else."""
+    from src.meeting_confirm import MeetingQuestion
+
+    _on(monkeypatch, platform)
+    opened = []
+    question = MeetingQuestion(
+        is_enabled=lambda: True,
+        session=lambda: (True, 1),
+        upload=lambda s, e: None,
+        clip=lambda s, e: (s, e),
+        ask=lambda s, e: opened.append((s, e)) or meeting_dialog.DialogResult(meeting_dialog.NO),
+        min_span_seconds=60,
+    )
+    thread = question.offer(START, END, True)
+    if thread is not None:
+        thread.join(5)
+    assert bool(opened) is asks

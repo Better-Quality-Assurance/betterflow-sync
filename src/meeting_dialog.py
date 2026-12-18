@@ -84,6 +84,13 @@ def is_supported() -> bool:
     return sys.platform == "darwin" or sys.platform == "win32"
 
 
+def is_released() -> bool:
+    """Platforms where people are asked today. Mac only (Tudor Brad, 2026-12-18):
+    the Windows popup cannot show the approved button label, browser Teams is not
+    seen there, and nobody has tried it on a real Windows laptop yet."""
+    return sys.platform == "darwin"
+
+
 def build_text(start: datetime, end: datetime, tz: Optional[tzinfo] = None) -> str:
     """The question, in local 24 h time. ``tz`` is for tests; None = this machine."""
     a = start.astimezone(tz).strftime("%H:%M")
