@@ -1,0 +1,1039 @@
+"""A computer whose clock is wrong must not lose, or misdate, tracked time (#336).
+
+Device 20, 2026-12-17: its clock ran 8 days ahead for an hour. The server
+refused every event as ``too_new``, the heartbeat reported healthy, the refused
+events were dead-lettered dated 25 December, and the dead-letter replay would
+have delivered them on that day.
+
+Every test here drives code that existed before the fix (the heartbeat, the
+send path, the queue drain, the dead-letter replay, the health telemetry), so
+each one fails on an ASSERTION against the pre-fix tree, not on an import.
+
+The "computer clock" in these tests is the real wall clock (or a time_machine
+travel of it); the server's clock is whatever ``server_time`` the mocked
+heartbeat reports. "Clock 8 days ahead" therefore means the server answers
+``now - 8 days``.
+"""
+
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+
+import time_machine
+
+from src.config import Config
+from src.main import SyncCoordinator
+from src.sync.bf_client import BetterFlowClient, SyncResult
+from src.sync.queue import OfflineQueue
+from src.sync.sync_engine import SyncEngine, SyncStats
+
+EIGHT_DAYS = timedelta(days=8)
+BUCKET = "aw-watcher-window_host"
+
+
+def _engine(tmp: Path) -> SyncEngine:
+    engine = SyncEngine(
+        aw=Mock(),
+        bf=Mock(),
+        queue=OfflineQueue(db_path=tmp / "q.db", max_size=10000),
+        config=Config(),
+        time_tracker=Mock(),
+    )
+    engine.bf.send_events = Mock(side_effect=lambda events, **kw: SyncResult(
+        success=True, events_synced=len(events),
+        accepted_ids=[e["id"] for e in events],
+    ))
+    return engine
+
+
+def _heartbeat(engine: SyncEngine, server_offset: timedelta, times: int = 2) -> None:
+    """``times`` heartbeats whose server_time is the computer's clock plus
+    ``server_offset`` (negative offset = the computer is AHEAD)."""
+    for _ in range(times):
+        server_now = datetime.now(timezone.utc) + server_offset
+        engine.bf.heartbeat = Mock(return_value={
+            "data": {"server_time": server_now.isoformat(), "commands": []},
+        })
+        engine._send_heartbeat()
+
+
+def _event(eid: str, ts: datetime, duration: float = 60.0) -> dict:
+    return {
+        "id": eid,
+        "timestamp": ts.isoformat(),
+        "duration": duration,
+        "bucket_id": BUCKET,
+        "data": {"app": "Terminal"},
+    }
+
+
+def _sent(engine: SyncEngine) -> dict:
+    """id -> timestamp of every event that reached bf.send_events."""
+    out = {}
+    for call in engine.bf.send_events.call_args_list:
+        for ev in call.args[0]:
+            out[ev["id"]] = datetime.fromisoformat(ev["timestamp"])
+    return out
+
+
+def _drain(engine: SyncEngine) -> None:
+    engine._queue_backoff_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+    engine._process_queue(SyncStats())
+
+
+def _close(a: datetime, b: datetime, seconds: float = 30) -> bool:
+    return abs((a - b).total_seconds()) <= seconds
+
+
+# -- 1. the person is told --------------------------------------------------
+
+
+def test_wrong_clock_is_reported_to_the_app_after_heartbeat():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    seen = []
+    engine.on_clock_skew = seen.append
+
+    _heartbeat(engine, -EIGHT_DAYS, times=1)
+
+    assert seen, "the heartbeat measured an 8-day skew and told nobody"
+    assert abs(seen[-1] + EIGHT_DAYS.total_seconds()) < 60, seen
+
+
+def _coordinator(sync_engine) -> SyncCoordinator:
+    aw_manager = MagicMock()
+    aw_manager.health_snapshot.return_value = {}
+    tray = MagicMock()
+    tray.model = MagicMock()
+    tray.model.clock_skew_seconds = None
+    return SyncCoordinator(
+        config=MagicMock(), aw=MagicMock(), bf=MagicMock(),
+        queue=OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db"),
+        sync_engine=sync_engine, tray=tray, aw_manager=aw_manager,
+    )
+
+
+def test_wrong_clock_shows_a_notification_and_a_tray_row_then_clears():
+    coord = _coordinator(MagicMock())
+    with patch("src.main.send_notification") as notify:
+        coord.on_clock_skew(-EIGHT_DAYS.total_seconds())
+        coord.on_clock_skew(-EIGHT_DAYS.total_seconds())  # throttled
+    assert notify.call_count == 1
+    title, body = notify.call_args.args
+    assert "clock" in title.lower()
+    assert "8 days ahead" in body
+    assert coord.tray.model.clock_skew_seconds == -691200
+
+    with patch("src.main.send_notification") as notify:
+        coord.on_clock_skew(2.0)  # fixed
+    notify.assert_not_called()
+    assert coord.tray.model.clock_skew_seconds is None
+
+
+def test_tray_menu_shows_the_clock_row_only_while_wrong():
+    from src.ui.tray import TrayIcon, clock_skew_menu_label
+
+    assert clock_skew_menu_label(-691200) == (
+        "⚠️  Computer clock is 8 days ahead — fix date & time"
+    )
+    tray = TrayIcon.__new__(TrayIcon)
+    from src.ui.tray import TrayModel
+    tray.model = TrayModel()
+
+    def labels():
+        return [str(getattr(i, "text", "")) for i in tray._create_menu().items]
+
+    with patch.object(TrayIcon, "_get_status_text", return_value="ok"):
+        assert not any("Computer clock" in t for t in labels())
+        tray.model.clock_skew_seconds = -691200
+        assert any("8 days ahead" in t for t in labels())
+
+
+# -- 2. admins see it on the heartbeat ---------------------------------------
+
+
+def _heartbeat_payload(health: dict) -> dict:
+    c = BetterFlowClient.__new__(BetterFlowClient)
+    c._request = Mock(return_value={})
+    c._detect_timezone = Mock(return_value="Europe/Bucharest")
+    c.heartbeat(agent_version="1.5.155", health=health)
+    return c._request.call_args.kwargs["data"]
+
+
+def test_measured_clock_skew_reaches_the_heartbeat_wire():
+    """Producer (the coordinator's telemetry, reading the real engine) AND the
+    egress allowlist: a value the allowlist drops never reaches admins."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    _heartbeat(engine, -EIGHT_DAYS, times=1)
+    telemetry = _coordinator(engine)._build_health_telemetry()
+    data = _heartbeat_payload(telemetry)
+    assert "clock_skew_seconds" in data, sorted(data)
+    assert abs(data["clock_skew_seconds"] + 691200) < 60
+
+
+def test_clock_skew_is_omitted_until_measured():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    telemetry = _coordinator(engine)._build_health_telemetry()
+    assert "clock_skew_seconds" not in telemetry
+
+
+# -- 3. events land on the right day -----------------------------------------
+
+
+def test_clock_ahead_events_are_sent_at_true_time():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    _heartbeat(engine, -EIGHT_DAYS)
+    recorded = datetime.now(timezone.utc)
+
+    engine._send_events([_event("ahead-1", recorded)], SyncStats())
+
+    sent = _sent(engine)
+    assert "ahead-1" in sent, "a correctable event must be delivered, not held"
+    assert _close(sent["ahead-1"], recorded - EIGHT_DAYS), (
+        f"sent at {sent['ahead-1']}, recorded {recorded} on a clock 8 days ahead"
+    )
+
+
+def test_clock_behind_events_are_sent_at_true_time():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    two_days = timedelta(days=2)
+    _heartbeat(engine, two_days)  # server is 2 days AHEAD of this computer
+    recorded = datetime.now(timezone.utc)
+
+    engine._send_events([_event("behind-1", recorded)], SyncStats())
+
+    sent = _sent(engine)
+    assert "behind-1" in sent
+    assert _close(sent["behind-1"], recorded + two_days), sent
+
+
+def test_right_clock_changes_nothing():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    _heartbeat(engine, timedelta(seconds=3))
+    recorded = datetime.now(timezone.utc)
+    engine._send_events([_event("ok-1", recorded)], SyncStats())
+    assert _sent(engine)["ok-1"] == recorded
+
+
+def test_unconfirmed_offset_defers_and_then_corrects_from_the_queue():
+    """One measurement is not enough to rewrite a timestamp: the event waits
+    in the queue and is corrected after the confirming heartbeat."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    _heartbeat(engine, -EIGHT_DAYS, times=1)
+    recorded = datetime.now(timezone.utc)
+    engine._send_events([_event("wait-1", recorded)], SyncStats())
+    assert "wait-1" not in _sent(engine)
+    assert engine.queue.size() == 1
+
+    _heartbeat(engine, -EIGHT_DAYS, times=1)
+    _drain(engine)
+    sent = _sent(engine)
+    assert _close(sent["wait-1"], recorded - EIGHT_DAYS), sent
+    assert engine.queue.size() == 0
+
+
+def test_event_whose_time_cannot_be_established_is_held_never_sent():
+    """Recorded before this process could check the clock, on a device whose
+    clock is measured wrong: true time unknown. Held in the dead-letter table,
+    terminal, with a reason; never sent."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    before_check = datetime.now(timezone.utc) - timedelta(hours=1)
+    _heartbeat(engine, -EIGHT_DAYS)
+    engine.queue.enqueue([_event("pre-1", before_check)])
+
+    _drain(engine)
+
+    assert "pre-1" not in _sent(engine)
+    rows = engine.queue.get_dead_letter_events()
+    assert len(rows) == 1 and engine.queue.size() == 0
+    assert "clock" in (rows[0]["last_error"] or "")
+    with engine.queue._cursor() as cur:
+        cur.execute("SELECT terminal FROM dead_letter_events")
+        assert cur.fetchone()[0] == 1
+
+
+def test_clock_corrected_while_running():
+    """Clock 8 days ahead, then set right while the agent runs.
+
+    - the ActivityWatch checkpoint, left 8 days in the future of the fixed
+      clock, is moved back so new activity is read at all;
+    - an event queued under the wrong clock is delivered at its TRUE time;
+    - an event recorded after the fix is delivered as recorded.
+    """
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now + EIGHT_DAYS - timedelta(seconds=100), tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine.aw.is_running.return_value = False
+        engine.bf.is_reachable.return_value = False
+        engine.sync()  # the agent is running ...
+        # ... for 100s (under the clock-change threshold, so not a "change")
+        traveller.move_to(real_now + EIGHT_DAYS)
+        _heartbeat(engine, -EIGHT_DAYS)
+        # A finished event: recorded a minute ago, ended now.
+        wrong_clock_time = datetime.now(timezone.utc) - timedelta(seconds=60)
+        engine.queue.set_checkpoint(BUCKET, wrong_clock_time + timedelta(seconds=60))
+        engine.queue.enqueue([_event("under-wrong-clock", wrong_clock_time)])
+
+        traveller.move_to(real_now + timedelta(seconds=5))  # person fixes the clock
+        engine.sync()
+        cp = engine.queue.get_checkpoint(BUCKET)
+        assert cp <= datetime.now(timezone.utc) + timedelta(seconds=60), (
+            f"checkpoint {cp} left in the future: nothing new would be read for 8 days"
+        )
+
+        _heartbeat(engine, timedelta(0))
+        _drain(engine)
+        after_fix = datetime.now(timezone.utc)
+        engine._send_events([_event("after-fix", after_fix)], SyncStats())
+
+    sent = _sent(engine)
+    assert _close(sent["under-wrong-clock"], wrong_clock_time - EIGHT_DAYS), sent
+    assert sent["after-fix"] == after_fix
+
+
+# -- 4. the dead-letter replay never delivers onto the wrong day --------------
+
+
+def test_dead_lettered_too_new_event_is_never_replayed_onto_its_wrong_day():
+    """Device 20's 72 rows: refused as ``too_new``, dated 25 December. Once the
+    real date reaches 25 December they look storable and fresh — and the
+    replay used to send them, crediting the hour to that day. Here the agent
+    has no measurement at all (clock since fixed, new process): only the
+    stored rejection says the time is wrong, and that must be enough."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    dated = datetime.now(timezone.utc) - timedelta(minutes=30)  # "25 Dec, today"
+    engine.queue.enqueue([_event("dev20", dated)])
+    ids = [q.id for q in engine.queue.dequeue(batch_size=10)]
+    for _ in range(5):
+        engine.queue.increment_retry(ids, "1 event(s) rejected: too_new")
+    engine.queue.remove_failed(
+        max_retries=5, now=datetime.now(timezone.utc) - timedelta(hours=2)
+    )
+    assert engine.queue.dead_letter_count() == 1
+
+    engine._observe_clock()  # what sync() does first
+    _drain(engine)
+    assert "dev20" not in _sent(engine), "replayed onto the day its wrong timestamp names"
+    _heartbeat(engine, timedelta(0))  # this clock is right now
+    engine._observe_clock()
+    _drain(engine)
+    _drain(engine)
+
+    assert "dev20" not in _sent(engine), "replayed onto the day its wrong timestamp names"
+    rows = engine.queue.get_dead_letter_events()
+    assert len(rows) == 1
+    assert "held, never replayed" in (rows[0]["last_error"] or "")
+    with engine.queue._cursor() as cur:
+        cur.execute("SELECT terminal FROM dead_letter_events")
+        assert cur.fetchone()[0] == 1
+
+
+def test_future_dated_queued_event_is_held_once_clock_is_known_right():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    _heartbeat(engine, timedelta(0))
+    engine.queue.enqueue([_event("future", datetime.now(timezone.utc) + timedelta(days=7))])
+    _drain(engine)
+    assert "future" not in _sent(engine)
+    assert engine.queue.dead_letter_count() == 1
+
+
+def test_restart_keeps_correcting_what_the_previous_run_recorded():
+    """The clock ledger is persisted: an event recorded and queued by the
+    previous process, under a clock measured 8 days ahead, is corrected by the
+    next one as soon as it re-measures the same offset — not held, not sent
+    as recorded."""
+    tmp = Path(tempfile.mkdtemp())
+    first = _engine(tmp)
+    _heartbeat(first, -EIGHT_DAYS)
+    recorded = datetime.now(timezone.utc)
+    first.queue.enqueue([_event("before-restart", recorded, duration=0)])
+    first.queue.close()
+
+    second = _engine(tmp)
+    _heartbeat(second, -EIGHT_DAYS, times=1)
+    _drain(second)
+
+    sent = _sent(second)
+    assert "before-restart" in sent, "held although the offset was known"
+    assert _close(sent["before-restart"], recorded - EIGHT_DAYS), sent
+
+
+def test_clock_step_first_seen_by_the_heartbeat_still_moves_checkpoints():
+    """The heartbeat runs on its own thread and can be the first to notice the
+    clock was set back; the sync cycle must still move the checkpoints."""
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now + EIGHT_DAYS, tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine._observe_clock()
+        engine.queue.set_checkpoint(BUCKET, datetime.now(timezone.utc))
+        traveller.move_to(real_now)
+        _heartbeat(engine, timedelta(0), times=1)  # sees the step first
+        engine._observe_clock()
+        cp = engine.queue.get_checkpoint(BUCKET)
+    assert cp <= real_now + timedelta(seconds=60), cp
+
+
+def test_restart_after_clock_fixed_moves_future_checkpoints_by_the_measured_offset():
+    """Clock 8 days ahead, agent quit, clock fixed, agent started again: this
+    process never saw a step, yet the checkpoints are 8 days in its future.
+    They move to the TRUE time they stood for (from the persisted offset), so
+    activity recorded since is read rather than skipped."""
+    tmp = Path(tempfile.mkdtemp())
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now - timedelta(hours=1) + EIGHT_DAYS, tick=True) as traveller:
+        first = _engine(tmp)
+        first._observe_clock()
+        _heartbeat(first, -EIGHT_DAYS)
+        wrong = datetime.now(timezone.utc)
+        first.queue.set_checkpoint(BUCKET, wrong)
+        first._observe_clock()
+        first.queue.close()
+
+        traveller.move_to(real_now)  # fixed while the agent was not running
+        second = _engine(tmp)
+        second._observe_clock()
+        cp = second.queue.get_checkpoint(BUCKET)
+    assert _close(cp, wrong - EIGHT_DAYS, seconds=60), (cp, wrong - EIGHT_DAYS)
+
+
+def test_backlog_after_restart_waits_for_the_first_clock_check_instead_of_being_held():
+    """Device with a wrong clock recently measured, agent off for a while: the
+    backlog recorded while it was off is covered by no segment until this
+    run's first measurement bridges the gap. It must wait for that, not be
+    held before the heartbeat had a chance to run."""
+    tmp = Path(tempfile.mkdtemp())
+    first = _engine(tmp)
+    first._observe_clock()
+    _heartbeat(first, -EIGHT_DAYS)
+    first.queue.close()
+
+    with time_machine.travel(datetime.now(timezone.utc) + timedelta(hours=2), tick=True):
+        second = _engine(tmp)
+        second._observe_clock()
+        while_off = datetime.now(timezone.utc) - timedelta(hours=1)
+        second.queue.enqueue([_event("while-off", while_off, duration=0)])
+        _drain(second)  # before any heartbeat in this run
+        assert second.queue.dead_letter_count() == 0, "held before the clock was checked"
+        assert "while-off" not in _sent(second)
+
+        _heartbeat(second, -EIGHT_DAYS)  # same offset: the gap is bridged
+        _drain(second)
+    sent = _sent(second)
+    assert _close(sent["while-off"], while_off - EIGHT_DAYS), sent
+
+
+def _dead_letter_one(queue: OfflineQueue, ev: dict, last_error: str) -> None:
+    queue.enqueue([ev])
+    ids = [q.id for q in queue.dequeue(batch_size=10)]
+    for _ in range(5):
+        queue.increment_retry(ids, last_error)
+    queue.remove_failed(max_retries=5, now=datetime.now(timezone.utc) - timedelta(hours=2))
+
+
+def _terminal(queue: OfflineQueue) -> list:
+    with queue._cursor() as cur:
+        cur.execute("SELECT terminal, last_error FROM dead_letter_events")
+        return cur.fetchall()
+
+
+def test_replay_guard_verdicts_at_the_queue():
+    """The queue acts on the guard's verdict: HOLD marks the row terminal with
+    the reason (kept, never deleted); DEFER and an unknown verdict leave it
+    alone (fail closed); PASS replays it."""
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    def run(decision):
+        q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db")
+        _dead_letter_one(q, _event("x", datetime.now(timezone.utc) - timedelta(hours=1)), "boom")
+        stats = q.requeue_storable_dead_letter(
+            min_dead_age_seconds=0, clock_guard=lambda ev, err: decision,
+        )
+        return q, stats
+
+    q, stats = run(ClockDecision(Verdict.HOLD, reason="the reason"))
+    assert q.size() == 0 and stats["marked_terminal"] == 1
+    (terminal, err), = _terminal(q)
+    assert terminal == 1 and "the reason" in err and "previously: boom" in err
+
+    q, _ = run(ClockDecision(Verdict.DEFER, reason="later"))
+    assert q.size() == 0 and _terminal(q)[0][0] == 0
+
+    class Odd:
+        verdict = object()
+        reason = ""
+    q, _ = run(Odd())
+    assert q.size() == 0 and _terminal(q)[0][0] == 0, "unknown verdict replayed"
+
+    q, stats = run(ClockDecision(Verdict.PASS))
+    assert q.size() == 1 and stats["requeued"] == 1
+
+
+def test_hold_queued_moves_each_row_once_with_its_reason():
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db")
+    q.enqueue([_event("a", datetime.now(timezone.utc)), _event("b", datetime.now(timezone.utc))])
+    rows = q.dequeue(batch_size=10)
+    a = next(r for r in rows if r.event_data["id"] == "a")
+    q.hold_queued({a.id: "x" * 2000})
+    q.hold_queued({a.id: "again"})  # already moved: no second copy
+    assert q.size() == 1
+    (terminal, err), = _terminal(q)
+    assert terminal == 1 and err.startswith("held, never replayed (clock): x")
+    assert len(err) <= 500
+
+
+def test_ledger_persists_without_holding_its_lock():
+    """The store is a SQLite write; the dead-letter replay holds a write
+    transaction while asking the ledger. Writing under the ledger's lock
+    would make each wait on the other."""
+    from src.sync.clock_skew import ClockLedger
+
+    seen = []
+    ledger = None
+
+    def store(payload):
+        seen.append(ledger._lock.locked())
+
+    ledger = ClockLedger(store=store)
+    ledger.observe()
+    ledger.record_measurement(datetime.now(timezone.utc).timestamp())
+    assert seen and not any(seen), seen
+
+
+def test_last_cycle_before_quitting_is_corrected_after_the_clock_is_fixed():
+    """The ledger saves a segment's end at the last cycle; the agent keeps
+    recording until it quits. A queued event from that tail, recorded under
+    the confirmed wrong offset, is corrected after a restart on a fixed clock,
+    not held."""
+    tmp = Path(tempfile.mkdtemp())
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now - timedelta(hours=1) + EIGHT_DAYS, tick=True) as traveller:
+        first = _engine(tmp)
+        first._observe_clock()
+        _heartbeat(first, -EIGHT_DAYS)  # last ledger write of this run
+        traveller.shift(timedelta(seconds=90))
+        tail = datetime.now(timezone.utc)
+        first.queue.enqueue([_event("tail", tail, duration=30)])
+        first.queue.close()
+
+        traveller.move_to(real_now)
+        second = _engine(tmp)
+        second._observe_clock()
+        _heartbeat(second, timedelta(0))
+        _drain(second)
+    sent = _sent(second)
+    assert "tail" in sent, second.queue.get_dead_letter_events()
+    assert _close(sent["tail"], tail - EIGHT_DAYS), sent
+
+
+def test_a_mixed_batch_names_the_events_held_back_for_the_clock():
+    """A batch with one event the agent keeps off the wire (its period not
+    confirmed) and one it sends: the held-back one is named as such, so no
+    caller counts it as a server rejection."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    engine._observe_clock()
+    _heartbeat(engine, timedelta(0))
+    now = datetime.now(timezone.utc)
+    ok = _event("ok", now - timedelta(minutes=1))
+    wait = _event("wait", now - timedelta(minutes=2))
+    from src.sync.clock_skew import ClockDecision, Verdict
+    decided = {id(ok): ClockDecision(Verdict.PASS), id(wait): ClockDecision(Verdict.DEFER)}
+    result = engine._egress_send([ok, wait], decided=decided)
+    assert result.accepted_ids == ["ok"] and result.events_queued == 1
+    assert [e["id"] for e in engine.bf.send_events.call_args.args[0]] == ["ok"]
+
+
+
+def test_replayed_too_new_row_keeps_its_rejection_marker():
+    """A too_new row replayed because its offset is known carries the marker
+    back into the queue, so a later check still knows its time was wrong."""
+    from src.sync.clock_skew import ClockDecision, Verdict
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db")
+    _dead_letter_one(q, _event("x", datetime.now(timezone.utc) - timedelta(hours=1)),
+                     "1 event(s) rejected: too_new x1")
+    q.requeue_storable_dead_letter(
+        min_dead_age_seconds=0,
+        clock_guard=lambda ev, err: ClockDecision(Verdict.CORRECT, offset=-60.0),
+    )
+    (row,) = q.dequeue(batch_size=10)
+    assert "too_new" in (row.last_error or "")
+
+
+def test_skew_evidence_survives_segment_trimming():
+    """A confirmed wrong clock, then many sleeps with no heartbeat between
+    them (each wake opens an unmeasured segment). The skewed segment must not
+    be trimmed away with its evidence: events it covered stay correctable,
+    and anything unattributable is held, never sent as recorded."""
+    from src.sync import clock_skew
+    from src.sync.clock_skew import ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    stored = {}
+    ledger = ClockLedger(store=lambda p: stored.update(p=p),
+                         wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    two_days = 2 * 86400.0
+    ledger.record_measurement(wall[0] + two_days)
+    ledger.record_measurement(wall[0] + two_days)
+    recorded = wall[0]
+    for _ in range(clock_skew.MAX_SEGMENTS + 4):
+        wall[0] += 3600  # an hour asleep: wall moves, monotonic does not
+        ledger.observe()
+        mono[0] += 1
+    ev = _event("x", datetime.fromtimestamp(recorded, tz=timezone.utc), duration=0)
+    d = ledger.decide(ev)
+    assert d.verdict is not Verdict.PASS, d
+
+    reloaded = ClockLedger(persisted=stored["p"], wall=lambda: wall[0], mono=lambda: mono[0])
+    reloaded.observe()
+    assert reloaded.decide(ev).verdict is not Verdict.PASS
+
+
+def test_clock_set_back_on_a_healthy_machine_defers_instead_of_holding():
+    """Clock right (stable, offset ~0), then set back a day. Before the new
+    setting is measured, queued events look "in the future" of the clock:
+    they must wait for the measurement, not be held for good."""
+    from src.sync.clock_skew import ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ledger.record_measurement(wall[0])
+    ledger.record_measurement(wall[0])
+    ev = _event("x", datetime.fromtimestamp(wall[0], tz=timezone.utc), duration=0)
+    wall[0] -= 86400
+    mono[0] += 5
+    ledger.observe()
+    assert ledger.decide(ev).verdict is Verdict.DEFER
+    ledger.record_measurement(wall[0] + 86400)
+    ledger.record_measurement(wall[0] + 86400)
+    assert ledger.decide(ev).verdict is Verdict.PASS
+
+
+def test_too_new_flag_is_per_row_not_per_event_id():
+    """Two queued rows share an event id; only one was refused as too_new.
+    The other, recorded on a right clock, must be sent, not held."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    engine._observe_clock()
+    _heartbeat(engine, timedelta(0))
+    t = datetime.now(timezone.utc) - timedelta(minutes=5)
+    engine.queue.enqueue([_event("same", t, duration=0)])
+    ids = [q.id for q in engine.queue.dequeue(batch_size=10)]
+    engine.queue.increment_retry(ids, "1 event(s) rejected: too_new x1")
+    engine.queue.enqueue([_event("same", t + timedelta(seconds=1), duration=0)])
+    _drain(engine)
+    sent_batches = [e for c in engine.bf.send_events.call_args_list for e in c.args[0]]
+    assert any(e["timestamp"] == (t + timedelta(seconds=1)).isoformat() for e in sent_batches), (
+        engine.queue.get_dead_letter_events()
+    )
+
+
+def test_a_slow_heartbeat_does_not_split_a_confirmed_clock_setting():
+    from src.sync.clock_skew import ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ahead = -8 * 86400.0
+    ledger.record_measurement(wall[0] + ahead, request_started=wall[0])
+    ledger.record_measurement(wall[0] + ahead, request_started=wall[0])
+    recorded = wall[0] + 10
+    # a 94 s round trip against a hung server: the server stamped its time
+    # early, the response arrived 94 s later
+    started = wall[0] + 20
+    wall[0] += 114
+    mono[0] += 114
+    ledger.record_measurement(started + ahead, request_started=started)
+    ev = _event("x", datetime.fromtimestamp(recorded, tz=timezone.utc), duration=0)
+    d = ledger.decide(ev)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - ahead) < 1, d
+
+
+def test_clock_warning_rewarns_when_the_clock_is_set_wrong_the_other_way():
+    coord = _coordinator(MagicMock())
+    with patch("src.main.send_notification") as notify, \
+            patch("src.main.time.monotonic", side_effect=[1000.0, 1000.0 + 5 * 3600]):
+        coord.on_clock_skew(-EIGHT_DAYS.total_seconds())
+        coord.on_clock_skew(2 * 86400.0)  # now 2 days behind, 5 h later
+    assert notify.call_count == 2
+
+
+def test_clock_set_back_on_a_healthy_machine_holds_new_events_until_measured():
+    """No history of a wrong clock; someone sets it back 3 days. Events
+    recorded before the next heartbeat must not go out dated 3 days early
+    (the server would accept them onto the wrong day): they are queued, and
+    sent corrected once the new setting is measured."""
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now, tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine._observe_clock()
+        _heartbeat(engine, timedelta(0))
+        traveller.move_to(real_now - timedelta(days=3))
+        engine._observe_clock()
+        recorded = datetime.now(timezone.utc)
+        result = engine._egress_send([_event("set-back", recorded, duration=0)],
+                                     queue_excluded=True)
+        assert result.success and result.events_queued == 1, result
+        assert "set-back" not in _sent(engine)
+
+        _heartbeat(engine, timedelta(days=3))
+        _drain(engine)
+    sent = _sent(engine)
+    assert _close(sent["set-back"], recorded + timedelta(days=3)), sent
+
+
+def test_live_batch_with_a_held_back_event_reads_as_success_and_queues_it():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    engine._observe_clock()
+    _heartbeat(engine, -EIGHT_DAYS, times=1)  # measured once: not confirmed
+    now = datetime.now(timezone.utc)
+    stats = SyncStats()
+    engine._send_events([_event("live", now, duration=0)], stats)
+    assert not any("not accepted" in e or "transient" in e for e in stats.errors), stats.errors
+    assert engine.queue.size() == 1
+
+
+def test_activity_recorded_while_the_agent_was_off_after_the_clock_was_fixed_is_sent():
+    """Clock 8 days ahead and measured; the person fixes it; the agent was not
+    running while ActivityWatch kept recording with correct times. Those
+    events fit only the fixed clock, so they are sent as recorded, not held."""
+    tmp = Path(tempfile.mkdtemp())
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now - timedelta(hours=3) + EIGHT_DAYS, tick=True) as traveller:
+        first = _engine(tmp)
+        first._observe_clock()
+        _heartbeat(first, -EIGHT_DAYS)
+        first.queue.close()
+
+        traveller.move_to(real_now)
+        second = _engine(tmp)
+        second._observe_clock()
+        while_off = datetime.now(timezone.utc) - timedelta(hours=1)
+        second.queue.enqueue([_event("while-off", while_off, duration=0)])
+        _heartbeat(second, timedelta(0))
+        _drain(second)
+    assert _sent(second).get("while-off") == while_off, second.queue.get_dead_letter_events()
+
+
+def test_waiting_for_a_clock_reading_is_bounded():
+    """Heartbeats that never carry server_time: after a few, the agent stops
+    waiting and sends as before #336 rather than stalling the queue."""
+    from src.sync.clock_skew import UNUSABLE_READINGS_LIMIT
+
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now, tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine._observe_clock()
+        _heartbeat(engine, timedelta(0))
+        traveller.move_to(real_now - timedelta(days=1))  # set back: must wait
+        engine._observe_clock()
+        engine.queue.enqueue([_event("e", datetime.now(timezone.utc), duration=0)])
+        _drain(engine)
+        assert "e" not in _sent(engine)
+        engine.bf.heartbeat = Mock(return_value={"data": {"commands": []}})
+        for _ in range(UNUSABLE_READINGS_LIMIT):
+            engine._send_heartbeat()
+        _drain(engine)
+    assert "e" in _sent(engine)
+
+
+def test_clock_wrong_at_start_up_is_measured_before_anything_is_sent():
+    """The clock went 2 days behind while the agent was off, on a device with
+    no history of a wrong clock. The first cycle reads the clock (inside the
+    cycle, before sending), so events of that cycle are not sent dated 2 days
+    early."""
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now - timedelta(days=2), tick=True):
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine.bf.heartbeat = Mock(return_value={"data": {
+            "server_time": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+            "commands": []}})
+        assert engine.clock_check_if_due() is None  # what the app runs before sync()
+        assert engine.bf.heartbeat.called, "no clock reading before the cycle's sends"
+        engine._observe_clock()
+        recorded = datetime.now(timezone.utc)
+        engine._send_events([_event("first-cycle", recorded, duration=0)], SyncStats())
+        # The reading is confirmed by the next heartbeat; then the queued
+        # event goes out at its true time, 2 days later than recorded.
+        engine.clock_check_if_due()
+        _heartbeat(engine, timedelta(days=2))
+        _drain(engine)
+    sent = _sent(engine)
+    assert "first-cycle" in sent, engine.queue.get_dead_letter_events()
+    assert _close(sent["first-cycle"], recorded + timedelta(days=2)), sent
+
+
+def test_a_batch_held_only_for_the_clock_does_not_clear_the_send_backoff():
+    engine = _engine(Path(tempfile.mkdtemp()))
+    engine._observe_clock()
+    _heartbeat(engine, -EIGHT_DAYS, times=1)  # one reading: not confirmed
+    until = datetime.now(timezone.utc) + timedelta(minutes=10)
+    engine._queue_backoff_until = until
+    stats = SyncStats()
+    engine._send_events([_event("held", datetime.now(timezone.utc), duration=0)], stats)
+    assert engine._queue_backoff_until == until
+    assert stats.events_queued == 1
+
+
+def test_a_setting_trusted_on_one_reading_stays_trusted_after_a_restart():
+    from src.sync.clock_skew import UNUSABLE_READINGS_LIMIT, ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    stored = {}
+    ledger = ClockLedger(store=lambda p: stored.update(p=p),
+                         wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ledger.record_measurement(wall[0] - 8 * 86400.0)
+    for _ in range(UNUSABLE_READINGS_LIMIT):
+        ledger.note_unusable_reading()
+    ev = _event("x", datetime.fromtimestamp(wall[0], tz=timezone.utc), duration=0)
+    assert ledger.decide(ev).verdict is Verdict.CORRECT
+
+    # The person fixes the clock and the agent restarts: the clock now reads
+    # true time, 8 days behind what the previous run's clock read.
+    wall[0] += 600
+    fixed = lambda: wall[0] - 8 * 86400.0  # noqa: E731
+    later = ClockLedger(persisted=stored["p"], wall=fixed, mono=lambda: mono[0])
+    later.observe()
+    later.record_measurement(fixed())  # offset 0 now
+    later.record_measurement(fixed())
+    d = later.decide(ev)
+    assert d.verdict is Verdict.CORRECT, d
+
+
+def test_the_clock_check_runs_once_per_clock_setting_outside_the_cycle():
+    """One extra heartbeat per clock setting, never one per cycle; and none
+    from inside sync(), which holds the sync lock."""
+    engine = _engine(Path(tempfile.mkdtemp()))
+    engine.bf.heartbeat = Mock(return_value={"data": {
+        "server_time": datetime.now(timezone.utc).isoformat(), "commands": []}})
+    engine.clock_check_if_due()
+    engine.clock_check_if_due()
+    assert engine.bf.heartbeat.call_count == 1
+
+    other = _engine(Path(tempfile.mkdtemp()))
+    other.bf.heartbeat = Mock(return_value={"data": {"commands": []}})
+    other.aw.is_running.return_value = False
+    other.bf.is_reachable.return_value = False
+    other.sync()
+    assert not other.bf.heartbeat.called
+
+
+def test_app_runs_the_clock_check_before_taking_the_sync_lock():
+    from src.main import SyncCoordinator
+
+    order = []
+    coord = SyncCoordinator.__new__(SyncCoordinator)
+    coord.sync_engine = Mock()
+    coord.sync_engine.clock_check_if_due.side_effect = lambda: order.append("clock")
+    coord._acquire_sync_slot = lambda: order.append("lock")  # returns None: skip
+    coord._do_sync()
+    assert order == ["clock", "lock"]
+
+
+def test_the_app_clock_check_does_not_steal_the_clock_step_from_the_checkpoint_rebase():
+    """The app's clock check runs first in every cycle; the step it notices
+    must still reach _observe_clock, which moves checkpoints back BY it."""
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now + timedelta(hours=5), tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine.bf.heartbeat = Mock(return_value={"data": {"commands": []}})
+        engine._observe_clock()
+        cp_before = datetime.now(timezone.utc)
+        engine.queue.set_checkpoint(BUCKET, cp_before)
+        traveller.move_to(real_now)
+        engine.clock_check_if_due()
+        engine._observe_clock()
+        cp = engine.queue.get_checkpoint(BUCKET)
+    assert _close(cp, cp_before - timedelta(hours=5), seconds=60), cp
+
+
+def test_a_span_across_a_reading_split_is_still_corrected():
+    from src.sync.clock_skew import ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ahead = -8 * 86400.0
+    ledger.record_measurement(wall[0] + ahead)
+    ledger.record_measurement(wall[0] + ahead)
+    started = wall[0] + 10
+    wall[0] += 600
+    mono[0] += 600
+    ledger.record_measurement(wall[0] + ahead + 90)  # drifted 90 s: split
+    ledger.record_measurement(wall[0] + ahead + 90)  # new reading confirmed
+    ev = _event("long", datetime.fromtimestamp(started, tz=timezone.utc), duration=900)
+    d = ledger.decide(ev)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - ahead) < 1, d
+
+
+def test_a_held_back_event_never_reaches_the_wire_even_when_the_send_fails():
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    engine = _engine(Path(tempfile.mkdtemp()))
+    now = datetime.now(timezone.utc)
+    ok, wait = _event("ok", now), _event("wait", now)
+    engine.bf.send_events = Mock(return_value=SyncResult(
+        success=False, accepted_ids=[], errors=[{"event": "ok", "reason": "bad"}]))
+    engine._egress_send([ok, wait], decided={
+        id(ok): ClockDecision(Verdict.PASS), id(wait): ClockDecision(Verdict.DEFER)})
+    assert [e["id"] for e in engine.bf.send_events.call_args.args[0]] == ["ok"]
+
+
+def test_a_clipped_copy_keeps_the_callers_clock_verdict():
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    engine = _engine(Path(tempfile.mkdtemp()))
+    now = datetime.now(timezone.utc)
+    ev = _event("x", now - timedelta(minutes=10), duration=600)
+    engine._egress_snapshot = lambda: Mock(owner_since=now - timedelta(minutes=5), generation=1)
+    result = engine._egress_send([ev], decided={id(ev): ClockDecision(Verdict.DEFER)})
+    assert not engine.bf.send_events.called
+    assert result.success is False and result.transient is True
+
+
+def test_events_starting_just_after_a_reading_split_are_not_held():
+    from src.sync.clock_skew import ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ahead = -8 * 86400.0
+    ledger.record_measurement(wall[0] + ahead)
+    ledger.record_measurement(wall[0] + ahead)
+    wall[0] += 600
+    mono[0] += 600
+    split_at = wall[0]
+    ledger.record_measurement(wall[0] + ahead + 90)
+    ledger.record_measurement(wall[0] + ahead + 90)
+    ev = _event("after", datetime.fromtimestamp(split_at + 60, tz=timezone.utc), duration=0)
+    d = ledger.decide(ev)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - (ahead + 90)) < 1, d
+
+
+def test_unmeasurable_clock_sends_new_events_as_before_even_with_past_evidence():
+    from src.sync.clock_skew import UNUSABLE_READINGS_LIMIT, ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ledger.record_measurement(wall[0] - 8 * 86400.0)
+    ledger.record_measurement(wall[0] - 8 * 86400.0)
+    wall[0] -= 8 * 86400.0  # the person fixes the clock
+    mono[0] += 5
+    ledger.observe()
+    for _ in range(UNUSABLE_READINGS_LIMIT):
+        ledger.note_unusable_reading()
+    ev = _event("new", datetime.fromtimestamp(wall[0], tz=timezone.utc), duration=0)
+    assert ledger.decide(ev).verdict is Verdict.PASS
+    assert ledger.decide(ev, prior_too_new=True).verdict is Verdict.HOLD
+
+
+def test_a_small_clock_set_back_still_moves_checkpoints_by_the_step():
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now + timedelta(seconds=250), tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine._observe_clock()
+        cp_before = datetime.now(timezone.utc)
+        engine.queue.set_checkpoint(BUCKET, cp_before)
+        traveller.move_to(real_now)
+        engine._observe_clock()
+        cp = engine.queue.get_checkpoint(BUCKET)
+    assert _close(cp, cp_before - timedelta(seconds=250), seconds=5), cp
+
+
+def test_failing_heartbeats_neither_trust_the_clock_nor_wait_forever():
+    from src.sync.bf_client import BetterFlowClientError
+    from src.sync.clock_skew import EVENT_RETENTION_DAYS, UNUSABLE_READINGS_LIMIT, Verdict
+
+    real_now = datetime.now(timezone.utc)
+    with time_machine.travel(real_now, tick=True) as traveller:
+        engine = _engine(Path(tempfile.mkdtemp()))
+        engine._observe_clock()
+        _heartbeat(engine, timedelta(0))
+        traveller.move_to(real_now - timedelta(days=1))
+        engine._observe_clock()
+        recorded = datetime.now(timezone.utc)
+        engine.queue.enqueue([_event("e", recorded, duration=0)])
+        engine.bf.heartbeat = Mock(side_effect=BetterFlowClientError("503"))
+        for _ in range(UNUSABLE_READINGS_LIMIT + 2):
+            engine._send_heartbeat()
+        _drain(engine)
+        # Failed heartbeats say nothing about the clock: still waiting.
+        assert "e" not in _sent(engine)
+        assert engine._clock.decide(_event("e", recorded, duration=0)).verdict is Verdict.DEFER
+        # The bound: once past retention the queue MOVES it, counted.
+        summary = engine.queue.evict_unstorable(
+            now=recorded + timedelta(days=EVENT_RETENTION_DAYS, minutes=1))
+    assert summary["count"] == 1
+    assert engine.queue.dead_letter_count() >= 1
+
+
+def test_a_too_new_marker_survives_a_later_different_failure():
+    from src.sync.clock_skew import was_rejected_too_new
+
+    engine = _engine(Path(tempfile.mkdtemp()))
+    engine.queue.enqueue([_event("e", datetime.now(timezone.utc))])
+    row = engine.queue.dequeue(10)[0]
+    engine.queue.increment_retry([row.id], "too_new")
+    engine.queue.increment_retry([row.id], "duplicate_key")
+    row = engine.queue.dequeue(10)[0]
+    assert was_rejected_too_new(row.last_error), row.last_error
+    assert "duplicate_key" in row.last_error
+
+
+def test_only_the_row_refused_as_too_new_carries_too_new():
+    from src.sync.clock_skew import was_rejected_too_new
+
+    engine = _engine(Path(tempfile.mkdtemp()))
+    now = datetime.now(timezone.utc)
+    engine.queue.enqueue([_event("a", now), _event("b", now - timedelta(minutes=1))])
+    engine.bf.send_events = Mock(return_value=SyncResult(
+        success=False, accepted_ids=[], errors=[
+            {"event": "a", "reason": "too_new"},
+            {"event": "b", "reason": "bad_bucket"},
+        ]))
+    _drain(engine)
+    rows = {q.event_data["id"]: q.last_error for q in engine.queue.dequeue(10)}
+    assert was_rejected_too_new(rows["a"]), rows
+    assert not was_rejected_too_new(rows["b"]), rows
+
+
+def test_work_after_the_heartbeat_answer_does_not_count_as_round_trip():
+    from src.sync.clock_skew import ClockLedger, MAX_READING_ROUND_TRIP_SECONDS
+
+    wall = [1_800_000_000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: wall[0] - 1_799_000_000.0)
+    ledger.observe()
+    sent = wall[0]
+    answered = sent + 2
+    # Server commands and version checks ran after the answer, longer than
+    # any round trip the clock check accepts.
+    wall[0] = answered + MAX_READING_ROUND_TRIP_SECONDS + 60
+    offset = ledger.record_measurement(
+        sent + 1 + 3600, request_started=sent, response_received=answered)
+    assert abs(offset - 3600) < 1, offset
+    assert ledger._open.unusable == 0 and ledger._open.confirmations == 1
+
+
+def test_a_clock_jumping_days_ahead_never_ages_good_events_into_a_hold():
+    from src.sync.clock_skew import ClockLedger, Verdict
+
+    wall = [1_800_000_000.0]
+    mono = [1000.0]
+    ledger = ClockLedger(wall=lambda: wall[0], mono=lambda: mono[0])
+    ledger.observe()
+    ledger.record_measurement(wall[0])
+    ledger.record_measurement(wall[0])
+    ev = _event("x", datetime.fromtimestamp(wall[0] - 60, tz=timezone.utc), duration=0)
+    wall[0] += 8 * 86400  # device 20: set 8 days ahead, not measured yet
+    mono[0] += 5
+    ledger.observe()
+    decision = ledger.decide(ev)
+    assert decision.verdict is not Verdict.HOLD, decision
