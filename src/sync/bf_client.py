@@ -616,6 +616,14 @@ class BetterFlowClient(BaseApiClient):
         # leaves the machine. See InputSource.capture_state and
         # main._build_health_telemetry.
         "input_capture_state",
+        # How far this computer's clock is from the server's, in seconds
+        # (server - local; NEGATIVE = the computer is AHEAD), measured from
+        # the heartbeat's own server_time. A clock more than 5 minutes off
+        # makes the server refuse or misdate every event, and before #336 the
+        # heartbeat kept reporting healthy while device 20 lost an hour this
+        # way. Lets the backend grade the device degraded with its own reason.
+        # Omitted until this process has measured it.
+        "clock_skew_seconds",
     )
 
     def heartbeat(
