@@ -1359,13 +1359,18 @@ class OfflineQueue:
                 except (json.JSONDecodeError, TypeError):
                     # Unparseable payload → can never be stored → evict it.
                     ev = None
-                if storable_after_clock_correction(
+                storable, judged = storable_after_clock_correction(
                     ev, row_error, stale_cutoff=stale_cutoff,
                     clock_guard=clock_guard,
-                )[0]:
+                )
+                if storable:
                     continue
                 bucket_id = ev.get("bucket_id") if ev else None
                 ts = ev.get("timestamp") if ev else None
+                # The loss/benign split below reads the age of the event AS
+                # JUDGED (corrected when the ledger corrects it), the same
+                # time the eviction decision used.
+                judged_ts = judged.get("timestamp") if isinstance(judged, dict) else None
                 evict_ids.append(rid)
                 if bucket_id:
                     bucket_ids.add(str(bucket_id))
@@ -1377,7 +1382,7 @@ class OfflineQueue:
                 # for size — e.g. a >24h private_time span whose loss overbills the
                 # window via trailing-grace — so surface it as loss (warning),
                 # never a quiet "benign flush" info log.
-                if bool(bucket_id) and _timestamp_within(ts, stale_cutoff):
+                if bool(bucket_id) and _timestamp_within(judged_ts, stale_cutoff):
                     real_loss += 1
                 else:
                     unstorable += 1

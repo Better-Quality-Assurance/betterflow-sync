@@ -1319,3 +1319,19 @@ def test_the_drop_report_does_not_count_a_correctable_row_as_unstorable():
         max_retries=5, now=now,
         clock_guard=lambda e, err: ClockDecision(Verdict.CORRECT, offset=9 * 86400.0))
     assert plain["real_loss_count"] == 0 and guarded["real_loss_count"] == 1
+
+
+def test_an_overlong_corrected_row_is_reported_as_real_loss_not_a_benign_flush():
+    """Evicted only for its duration once corrected: that is lost activity,
+    not an age flush, so the split reads the corrected time too."""
+    from src.sync.clock_skew import ClockDecision, Verdict
+    from src.sync.queue import MAX_EVENT_DURATION_SECONDS
+
+    now = datetime.now(timezone.utc)
+    ev = _event("long", now - timedelta(days=9), duration=MAX_EVENT_DURATION_SECONDS + 1)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(
+        now=now,
+        clock_guard=lambda e, err: ClockDecision(Verdict.CORRECT, offset=9 * 86400.0))
+    assert out["count"] == 1 and out["real_loss_count"] == 1, out
