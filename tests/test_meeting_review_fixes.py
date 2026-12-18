@@ -17,7 +17,7 @@ import pytest
 from src.config import Config, WorkingHoursConfig
 from src.idle_manager import IdleManager
 from src.meeting_confirm import MeetingQuestion
-from src.meeting_dialog import YES, DialogResult, build_text
+from src.meeting_dialog import NO, YES, DialogResult, build_text
 from src.sync.bf_client import BetterFlowAuthError, SyncResult
 from src.sync.front_window_log import FrontWindowLog
 from src.sync.queue import OfflineQueue
@@ -599,8 +599,8 @@ class TestDisclosure:
 
         text = privacy_notice.notice_text()
         assert (
-            "After a quiet stretch with Microsoft Teams open, BetterFlow may ask "
-            "whether you were in a Teams meeting. If you answer Yes, BetterFlow "
+            "On a Mac, after a quiet stretch with Microsoft Teams open, BetterFlow "
+            "may ask whether you were in a Teams meeting. If you answer Yes, BetterFlow "
             "saves that time, and your answer, as work time."
         ) in text
 
@@ -611,3 +611,41 @@ class TestDisclosure:
         assert declared.kind == DISCLOSED
         assert declared.value is False
         assert declared.server == (LIVE,)
+
+
+# --- second review round ----------------------------------------------------
+
+
+def test_a_stretch_over_4_hours_is_never_asked_even_if_working_hours_shorten_it():
+    """15:00 to 22:30 with hours ending at 18:00 must not become a 3 h meeting."""
+    asked = []
+    start = datetime(2026, 12, 18, 13, 0, tzinfo=timezone.utc)
+
+    def offer(raw_hours):
+        question = MeetingQuestion(
+            is_enabled=lambda: True,
+            session=lambda: (True, 1),
+            upload=lambda s, e: None,
+            clip=lambda s, e: (s, min(e, start + timedelta(hours=3))),
+            ask=lambda s, e: asked.append((s, e)) or DialogResult(NO),
+            min_span_seconds=60,
+            supported=lambda: True,
+        )
+        thread = question.offer(start, start + timedelta(hours=raw_hours), True)
+        if thread is not None:
+            thread.join(5)
+
+    offer(7.5)
+    assert asked == []
+    offer(3.5)  # control: within 4 h, so it is asked, clipped to 3 h
+    assert asked == [(start, start + timedelta(hours=3))]
+
+
+def test_the_real_coordinator_passes_an_interruption_to_the_idle_manager():
+    """The handler tests use a fake coordinator; this is the production link."""
+    from src import main
+
+    coordinator = object.__new__(main.SyncCoordinator)
+    coordinator.idle_mgr = Mock()
+    coordinator.record_interruption()
+    coordinator.idle_mgr.record_interruption.assert_called_once_with()

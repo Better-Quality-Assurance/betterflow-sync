@@ -9,10 +9,10 @@ the PERSON came back (IdleManager decides that). It asks only when ALL hold:
 * the question is released on this platform (macOS only for now, see
   ``meeting_dialog.is_released``) and nobody is mid-question;
 * Teams was the front window when the stretch began (``front_was_teams``);
-* working hours leave enough of the span: it is clipped by the ONE working-hours
-  rule (``WorkingHoursConfig.clip_span``) BEFORE anything else is checked, so the
-  dialog shows exactly the span that will be uploaded;
-* the clipped span is at least the idle threshold and at most 4 hours;
+* the whole quiet stretch is at most 4 hours, before any clipping;
+* working hours leave at least the idle threshold of it: it is clipped by the ONE
+  working-hours rule (``WorkingHoursConfig.clip_span``), so the dialog shows
+  exactly the span that will be uploaded;
 * a person is logged in, and the span has not been asked about already.
 
 The dialog runs on its own daemon thread, so sync and the idle tick never wait
@@ -123,9 +123,10 @@ class MeetingQuestion:
         return thread
 
     def _check(self, start: datetime, end: datetime) -> tuple:
-        """((start, end, who) | None, refusal reason). The span is clipped to
-        working hours FIRST, so every later check, the dialog text and the upload
-        all see the same span."""
+        """((start, end, who) | None, refusal reason). The 4 h limit reads the RAW
+        quiet stretch: working hours must not turn a 7 h absence into a 3 h
+        meeting. Then the span is clipped to working hours, and the minimum, the
+        dialog text and the upload all see that same clipped span."""
         if not self._supported():
             return None, "not released on this platform"
         if not self._is_enabled():
@@ -133,6 +134,8 @@ class MeetingQuestion:
         logged_in, who = self._session()
         if logged_in is not True:
             return None, "nobody is logged in"
+        if (end - start).total_seconds() > MAX_SPAN_SECONDS:
+            return None, "longer than 4 hours"
         clipped = self._clip(start, end)
         if clipped is None:
             return None, "outside working hours"
@@ -140,8 +143,6 @@ class MeetingQuestion:
         span = (end - start).total_seconds()
         if span < self._min_span:
             return None, "too short after working-hours clip"
-        if span > MAX_SPAN_SECONDS:
-            return None, "longer than 4 hours"
         return (start, end, who), None
 
     def _run(self, start: datetime, end: datetime, who) -> None:
