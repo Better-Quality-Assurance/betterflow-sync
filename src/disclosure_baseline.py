@@ -529,7 +529,13 @@ UNWATCHED_CONFIG_FIELDS: dict[str, str] = {
         "unpatched server misclassifies an unknown bucket_type as regular "
         "work (see sync_engine.send_lock_event's docstring). Off, nothing "
         "about what is monitored changes -- the lock still pauses tracking "
-        "locally, it just isn't reported to the server as a distinct span."
+        "locally, it just isn't reported to the server as a distinct span. "
+        "capabilities.meeting_confirm is the same kind of gate for the "
+        "\"Were you in a meeting?\" question: when a person returns after "
+        "a long idle stretch that began with Teams in front, the agent asks, "
+        "and uploads a meeting_confirmed span only after an explicit Yes "
+        "(app name and times only, never a window title). Off, no question "
+        "is ever shown and nothing is uploaded."
     ),
 }
 

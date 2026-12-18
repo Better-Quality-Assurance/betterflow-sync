@@ -32,6 +32,7 @@ except ImportError:
 try:
     from ..browser_tracker import is_browser_app
     from ..config import Config
+    from ..meeting_confirm import MAX_SPAN_SECONDS as MEETING_CONFIRM_MAX_SECONDS
     from .aw_client import AWClientError, AWConnectionError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
     from .bf_client import (
         BetterFlowClientError, BetterFlowAuthError, REASON_NO_CONFIRMATION,
@@ -45,6 +46,7 @@ try:
     from .daily_time_tracker import DailyTimeTracker
     from .wall_time_ledger import WallTimeLedger
     from .call_detector import CallDetector, CallEvent
+    from .front_window_log import FrontWindowLog
     from .foreground_activity import ForegroundActivityDetector, create_detector
     from .mic_activity import MicActivityDetector, create_mic_detector
     from .os_idle import get_system_idle_seconds
@@ -58,6 +60,7 @@ try:
 except ImportError:
     from browser_tracker import is_browser_app
     from config import Config
+    from meeting_confirm import MAX_SPAN_SECONDS as MEETING_CONFIRM_MAX_SECONDS
     from sync.aw_client import AWClientError, AWConnectionError, AWEvent, BUCKET_TYPE_WINDOW, BUCKET_TYPE_WINDOW_ALT, BUCKET_TYPE_AFK, BUCKET_TYPE_AFK_ALT, BUCKET_TYPE_WEB, BUCKET_TYPE_INPUT, INPUT_COUNT_KEYS, BUCKET_TYPE_CALL, CALL_STATUS_ONGOING, CALL_STATUS_COMPLETED
     from sync.bf_client import (
         BetterFlowClientError, BetterFlowAuthError, REASON_NO_CONFIRMATION,
@@ -71,6 +74,7 @@ except ImportError:
     from sync.daily_time_tracker import DailyTimeTracker
     from sync.wall_time_ledger import WallTimeLedger
     from sync.call_detector import CallDetector, CallEvent
+    from sync.front_window_log import FrontWindowLog
     from sync.foreground_activity import ForegroundActivityDetector, create_detector
     from sync.mic_activity import MicActivityDetector, create_mic_detector
     from sync.os_idle import get_system_idle_seconds
@@ -886,6 +890,12 @@ class SyncEngine:
             if config.call_detection.enabled
             else None
         )
+        # What was frontmost, for "Were you in a meeting?" (teams_was_front_at).
+        # Fed by the call detector, so with call detection off it stays empty
+        # and the question is never asked.
+        self._front_windows = FrontWindowLog()
+        if self._call_detector is not None:
+            self._call_detector.window_observer = self._front_windows.record
 
         # Microphone-in-use meeting detection: the system-level companion to
         # the window-title CallDetector above — it keeps seeing a meeting when
@@ -3651,6 +3661,55 @@ class SyncEngine:
             )
             return
         self._send_status_span(kind="lock", start=start, end=end)
+
+    def teams_was_front_at(self, when: datetime) -> bool:
+        """True only if Teams was the front window at ``when`` (unknown = False)."""
+        return self._front_windows.teams_at(when)
+
+    def send_meeting_confirmed(self, start: datetime, end: datetime) -> None:
+        """Upload one meeting_confirmed event for a span the person said Yes to.
+
+        Gated on ``capabilities.meeting_confirm`` exactly like send_lock_event
+        (an old server would misfile an unknown bucket_type as regular work).
+        The working-hours rule matches _send_status_span, which sends the
+        idle_time event for the same span: a span starting outside hours is
+        dropped and its end is clamped to the window close. Duration is capped
+        at 4 h; the server enforces its own ceiling too.
+
+        bucket_id is bf-meeting_<host>, NOT bf-status_<host>: the server patches
+        a re-sent row by device + bucket_id + timestamp, and the idle_time row
+        for the same span has the same timestamp under bf-status.
+        """
+        if not self.config.capabilities.meeting_confirm:
+            logger.debug("Dropping meeting_confirmed (server has not advertised it)")
+            return
+        if not self.config.working_hours.allows(start):
+            return
+        close = self.config.working_hours.window_close_after(start)
+        if close is not None and end > close:
+            end = close
+        duration = min((end - start).total_seconds(), MEETING_CONFIRM_MAX_SECONDS)
+        if duration < 1:
+            return
+        event = self._stamp_project({
+            "id": f"meeting_confirmed_{int(start.timestamp())}",
+            "timestamp": start.isoformat(),
+            "duration": round(duration, 2),
+            "bucket_id": f"bf-meeting_{self._hostname}",
+            "bucket_type": "meeting_confirmed",
+            "data": {"status": "meeting_confirmed", "app": "Microsoft Teams"},
+        })
+        try:
+            self._note_delivery_attempt()
+            result = self._egress_send([event])
+        except BetterFlowAuthError as e:
+            logger.warning("Auth error sending meeting_confirmed — not queued: %s", e)
+            return
+        if result.success:
+            logger.info("Sent meeting_confirmed event (%.0fs)", duration)
+        else:
+            logger.warning("Failed to send meeting_confirmed: %s — queueing", result.error or "unknown")
+            self._egress_enqueue([event])
 
     def _send_private_time_event(self, start: Optional[datetime] = None) -> None:
         """Send a private_time event covering the private mode duration."""

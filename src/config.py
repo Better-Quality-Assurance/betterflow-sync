@@ -451,6 +451,10 @@ class AgentCapabilities:
     """
 
     lock_time: bool = False
+    # "Were you in a meeting?": the server knows the meeting_confirmed bucket
+    # type, so the agent may ask and upload one after an explicit Yes. Off means
+    # no question is ever shown. Follows lock_time exactly (never persisted on).
+    meeting_confirm: bool = False
 
 
 @dataclass
@@ -1041,6 +1045,11 @@ class Config:
                 "Ignoring persisted capabilities.lock_time=true on load; it is "
                 "server-confirmed per-session via update_from_server"
             )
+        if capabilities_data.pop("meeting_confirm", None) is True:
+            logger.info(
+                "Ignoring persisted capabilities.meeting_confirm=true on load; it "
+                "is server-confirmed per-session via update_from_server"
+            )
         data.pop("screenshots", None)
 
         # Migrate legacy localhost:8000 URLs to production endpoint.
@@ -1101,6 +1110,7 @@ class Config:
         # not survive to a session that talks to a server which has since
         # rolled the capability back.
         data.get("capabilities", {}).pop("lock_time", None)
+        data.get("capabilities", {}).pop("meeting_confirm", None)
         tmp_file = config_file.with_suffix(".tmp")
         try:
             with open(tmp_file, "w") as f:
@@ -1447,6 +1457,9 @@ class Config:
         capabilities = server_config.get("capabilities")
         advertised = capabilities if isinstance(capabilities, list) else []
         self.capabilities.lock_time = "lock_time" in advertised
+        # Same rule for "Were you in a meeting?": absent, malformed or missing
+        # from the list means OFF, recomputed fresh on every fetch.
+        self.capabilities.meeting_confirm = "meeting_confirm" in advertised
 
         try:
             self.save()
