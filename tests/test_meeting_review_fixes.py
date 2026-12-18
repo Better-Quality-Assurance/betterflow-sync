@@ -140,6 +140,18 @@ class TestFrontWindowAfterLastInput:
         log.record("Slack", None, B + secs(1.4), 1900)
         assert log.teams_after(B) is False
 
+    def test_the_settle_instant_falls_in_a_gap_nearest_window_is_teams(self):
+        log = FrontWindowLog()
+        log.record("Safari", TEAMS_URL, B - secs(60), 62.0)  # ends B+2.0
+        log.record("Safari", TEAMS_URL, B + secs(4.5), 1900)
+        assert log.teams_after(B) is True
+
+    def test_the_settle_instant_falls_in_a_gap_nearest_window_is_not_teams(self):
+        log = FrontWindowLog()
+        log.record("Safari", TEAMS_URL, B - secs(60), 62.0)  # ends B+2.0 (1.0 s away)
+        log.record("Slack", None, B + secs(3.5), 1900)  # 0.5 s away
+        assert log.teams_after(B) is False
+
     def test_steady_teams_still_asks(self):
         log = FrontWindowLog()
         log.record("Safari", TEAMS_URL, B - secs(34), 1900)
