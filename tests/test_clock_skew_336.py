@@ -1149,7 +1149,7 @@ def test_unmeasured_run_before_a_skewed_segment_is_still_held():
     r.new_ledger(r.saved["p"])
     r.ledger.observe(); r.tick(600); r.ledger.observe()
     ev = r.ev("offline", r.wall[0] - 100)
-    r.off = -7200.0                              # next run's clock is 2h ahead
+    r.off = 7200.0                               # next run's clock is 2h behind
     r.tick(3600, sleep=True); r.ledger.observe()
     r.tick(30); r.read(); r.tick(30); r.read()
     assert r.ledger.decide(ev).verdict is Verdict.HOLD
@@ -1209,6 +1209,14 @@ def test_a_row_the_ledger_cannot_place_is_still_evicted_for_its_age():
     q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
     q.enqueue([ev])
     assert q.evict_unstorable(now=_now(r))["count"] == 1   # no guard: as before
+    # only a CORRECT verdict moves the age, whatever offset the answer carries
+    for verdict in (Verdict.HOLD, Verdict.PASS, Verdict.DEFER):
+        q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+        q.enqueue([ev])
+        out = q.evict_unstorable(
+            now=_now(r),
+            clock_guard=lambda e, err, v=verdict: ClockDecision(v, offset=8 * 86400.0))
+        assert out["count"] == 1, verdict
 
 
 def test_a_corrected_row_that_is_still_too_old_is_evicted():
@@ -1287,7 +1295,8 @@ def test_unmeasured_run_ended_by_a_clock_set_back_is_held_despite_healthy_neighb
     r.new_ledger(r.saved["p"])
     r.ledger.observe(); r.tick(600); r.ledger.observe()
     ev = r.ev("offline", r.wall[0] - 100)          # recorded 1h ahead of true time
-    r.tick(-3600 + 30); r.ledger.observe()          # time sync pulls it back
+    r.tick(4000)                                    # still offline, awake
+    r.tick(-3570); r.ledger.observe()               # time sync pulls it back
     r.tick(30); r.read(); r.tick(30); r.read()
     decision = r.ledger.decide(ev)
     assert decision.verdict is Verdict.HOLD, decision
@@ -1335,3 +1344,18 @@ def test_an_overlong_corrected_row_is_reported_as_real_loss_not_a_benign_flush()
         now=now,
         clock_guard=lambda e, err: ClockDecision(Verdict.CORRECT, offset=9 * 86400.0))
     assert out["count"] == 1 and out["real_loss_count"] == 1, out
+
+
+def test_the_drop_report_in_the_drain_uses_the_engines_clock_decision():
+    seen = {}
+    with tempfile.TemporaryDirectory() as d:
+        engine = _engine(Path(d))
+        real = engine.queue.failed_event_summary
+
+        def spy(*a, **kw):
+            seen.update(kw)
+            return real(*a, **kw)
+
+        engine.queue.failed_event_summary = spy
+        _drain(engine)
+    assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
