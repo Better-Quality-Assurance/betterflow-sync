@@ -282,8 +282,9 @@ def test_close_open_dialog_unblocks_a_waiting_ask_and_answers_no(monkeypatch):
     class BlockingPopen(FakePopen):
         def communicate(self, timeout=None):
             release.wait(5)
-            self.returncode = -9 if self.killed else 0
-            return (MAC_YES if not self.killed else ""), ""
+            # Worst case: the child had already printed Yes when quit killed it.
+            self.returncode = 0
+            return MAC_YES, ""
 
         def kill(self):
             super().kill()
