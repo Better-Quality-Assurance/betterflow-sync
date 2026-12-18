@@ -1296,7 +1296,7 @@ def test_unmeasured_run_ended_by_a_clock_set_back_is_held_despite_healthy_neighb
     r.ledger.observe(); r.tick(600); r.ledger.observe()
     ev = r.ev("offline", r.wall[0] - 100)          # recorded 1h ahead of true time
     r.tick(4000)                                    # still offline, awake
-    r.tick(-3570); r.ledger.observe()               # time sync pulls it back
+    r.wall[0] -= 3570; r.ledger.observe()           # time sync sets the clock back (wall only)
     r.tick(30); r.read(); r.tick(30); r.read()
     decision = r.ledger.decide(ev)
     assert decision.verdict is Verdict.HOLD, decision
