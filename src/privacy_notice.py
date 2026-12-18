@@ -131,6 +131,15 @@ NOTICE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (),
     ),
     (
+        # Added with "Were you in a meeting?" (capabilities.meeting_confirm).
+        # Plain on purpose: it must say that a Yes SAVES the time, and that the
+        # answer is saved with it. Wording needs the owner's approval to ship.
+        "After a quiet stretch with Microsoft Teams open, BetterFlow may ask "
+        "whether you were in a Teams meeting. If you answer Yes, BetterFlow "
+        "saves that time, and your answer, as work time.",
+        (),
+    ),
+    (
         "What it does not record:",
         (
             "The keys you press or the text you type",

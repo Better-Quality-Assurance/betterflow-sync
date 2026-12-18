@@ -454,6 +454,46 @@ BASELINE: dict[str, dict[str, Declared]] = {
         ),
     },
     # ----------------------------------------------------------------------
+    # AgentCapabilities — server-advertised feature gates. Watched, because one
+    # of them is NOT a mere deploy-order gate.
+    # ----------------------------------------------------------------------
+    "capabilities": {
+        "lock_time": Declared(
+            INTERNAL,
+            why=(
+                "A deploy-order compatibility gate, not a collection toggle. A "
+                "screen lock already pauses tracking and is detected "
+                "unconditionally (system_event_handler.py's on_screen_lock/"
+                "on_screen_unlock); this only decides whether that "
+                "already-occurring state is safe to UPLOAD as its own lock_time "
+                "event yet, because an unpatched server misclassifies an "
+                "unknown bucket_type as regular work (see "
+                "sync_engine.send_lock_event). Off, nothing about what is "
+                "monitored changes."
+            ),
+        ),
+        "meeting_confirm": Declared(
+            DISCLOSED,
+            value=False,
+            server=(LIVE,),
+            why=(
+                "Unlike lock_time this is NOT an upload gate on something "
+                "already collected: it starts a NEW kind of record. After a "
+                "long quiet stretch that began with Microsoft Teams in front, "
+                "the agent asks 'Were you in a meeting?' and, only on an "
+                "explicit Yes, uploads that span as a meeting_confirmed event "
+                "(app name 'Microsoft Teams' and the times, never a window "
+                "title), which the server counts as work. The agent also keeps "
+                "an in-memory yes/no of whether Teams was in front. The "
+                "server can switch it on for the whole fleet on the next "
+                "/config poll, with no release and no deferral gate, so the "
+                "notice employees acknowledge says so (privacy_notice.py) and "
+                "this entry pins it OFF as shipped. Changing the default or "
+                "the gate is a disclosure event."
+            ),
+        ),
+    },
+    # ----------------------------------------------------------------------
     # AWSettings — the local ActivityWatch endpoint plus the idle threshold.
     # ----------------------------------------------------------------------
     "aw": {
@@ -518,25 +558,6 @@ UNWATCHED_CONFIG_FIELDS: dict[str, str] = {
     "auto_install_updates": "Updater behaviour.",
     "update_channel": "Updater behaviour.",
     "debug_mode": "Local log verbosity.",
-    "capabilities": (
-        "A deploy-order compatibility gate (capabilities.lock_time), not a "
-        "collection toggle. A screen lock already pauses tracking and is "
-        "detected unconditionally (system_event_handler.py's on_screen_lock/"
-        "on_screen_unlock, wired with no Config field at all) -- that is the "
-        "collection decision, already made and not server-flippable. This "
-        "field only decides whether the already-occurring lock/unlock state "
-        "is safe to UPLOAD as its own lock_time event yet, because an "
-        "unpatched server misclassifies an unknown bucket_type as regular "
-        "work (see sync_engine.send_lock_event's docstring). Off, nothing "
-        "about what is monitored changes -- the lock still pauses tracking "
-        "locally, it just isn't reported to the server as a distinct span. "
-        "capabilities.meeting_confirm is the same kind of gate for the "
-        "\"Were you in a meeting?\" question: when a person returns after "
-        "a long idle stretch that began with Teams in front, the agent asks, "
-        "and uploads a meeting_confirmed span only after an explicit Yes "
-        "(app name and times only, never a window title). Off, no question "
-        "is ever shown and nothing is uploaded."
-    ),
 }
 
 
