@@ -103,3 +103,21 @@ TRASH/
 # Keep resources placeholder
 !resources/.gitkeep
 CODE_AUDIT_REPORT.md
+
+# Agent and tool output: never on main (clean-up 2026-12-18)
+/TRASH/
+/deprecated/
+/.superpowers/
+/docs/superpowers/
+/docs/plans/
+/coverage/
+/test-results/
+/playwright-report/
+/issue-*-report.md
+/task-*-report.md
+/*_SUMMARY.md
+/*_SUMMARY.txt
+/*_REPORT.md
+*.bak
+*.orig
+.DS_Store
