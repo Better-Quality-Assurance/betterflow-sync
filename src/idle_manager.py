@@ -22,12 +22,15 @@ class IdleManager:
         config,
         *,
         on_idle_pause: Optional[Callable[[bool], None]] = None,
+        meeting_question=None,
     ) -> None:
         self.sync_engine = sync_engine
         self.tray = tray
         self.aw = aw
         self.config = config
         self._on_idle_pause = on_idle_pause
+        # "Were you in a meeting?" (meeting_confirm.MeetingQuestion). None = never ask.
+        self._meeting_question = meeting_question
 
         self._state_lock = threading.Lock()
         self._idle_paused = False
@@ -68,17 +71,49 @@ class IdleManager:
         with self._state_lock:
             return self._idle_paused
 
-    def clear_idle_pause(self, send_event: bool = True) -> None:
-        """Clear idle pause state and optionally send the idle_time event."""
+    def clear_idle_pause(
+        self, send_event: bool = True, *, person_returned: bool = False
+    ) -> None:
+        """Clear idle pause state and optionally send the idle_time event.
+
+        ``person_returned`` is True ONLY on the two paths where the person
+        themselves is back (recent input, AFK cleared). Every other caller (an
+        engagement resume, pause, private time, sleep, lock, logout, shutdown)
+        leaves it False, so none of them can lead to the meeting question.
+        """
         with self._state_lock:
             was_paused = self._idle_paused
             idle_start = self._idle_start
+            last_wake = self._last_wake_ts
             self._idle_paused = False
             self._idle_start = None
+        # The span's end is frozen ONCE, so idle_time and the question cover
+        # exactly the same span (_send_status_span would otherwise take its own
+        # "now" a moment later).
+        end = datetime.now(timezone.utc)
         if was_paused and send_event and idle_start:
-            self.sync_engine.send_idle_event(idle_start)
+            self.sync_engine.send_idle_event(idle_start, end)
+            if person_returned and not (last_wake is not None and last_wake > idle_start):
+                self._offer_meeting_question(idle_start, end)
         if was_paused and self._on_idle_pause:
             self._on_idle_pause(False)
+
+    def _offer_meeting_question(self, start: datetime, end: datetime) -> None:
+        """Hand a finished idle span to the meeting question. A wake inside the
+        span (a sleep fell in it) never reaches here. Any failure is swallowed:
+        the question is an extra, it must never break resuming."""
+        question = self._meeting_question
+        if question is None:
+            return
+        try:
+            try:
+                front_was_teams = self.sync_engine.teams_was_front_at(start) is True
+            except Exception as e:
+                logger.debug("front-window lookup failed: %s", e)
+                front_was_teams = False
+            question.offer(start, end, front_was_teams)
+        except Exception as e:
+            logger.warning("meeting question offer failed: %s", e)
 
     def record_wake(self, wake_ts: Optional[datetime] = None) -> None:
         """Record the most recent system-wake instant.
@@ -275,7 +310,7 @@ class IdleManager:
                         "Recent in-process input - clearing idle pause "
                         "(AFK bucket was blind/stale)"
                     )
-                    self.clear_idle_pause(send_event=True)
+                    self.clear_idle_pause(send_event=True, person_returned=True)
                     reschedule(self.config.sync.interval_seconds)
                     self.tray.set_state(TrayState.SYNCING)
                     trigger_sync("idle_resume_sync")
@@ -386,7 +421,7 @@ class IdleManager:
             else:
                 if was_idle_paused:
                     logger.info("User active again - restoring normal sync interval")
-                    self.clear_idle_pause(send_event=True)
+                    self.clear_idle_pause(send_event=True, person_returned=True)
                     reschedule(self.config.sync.interval_seconds)
                     self.tray.set_state(TrayState.SYNCING)
                     trigger_sync("idle_resume_sync")

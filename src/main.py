@@ -59,6 +59,7 @@ try:
     from .update_checker import check_for_update
     from .break_manager import BreakManager
     from .idle_manager import IdleManager
+    from .meeting_confirm import create_meeting_question
     from .hours_tracker import HoursTracker
     from .update_handler import UpdateHandler
     from .system_event_handler import SystemEventHandler
@@ -102,6 +103,7 @@ except ImportError:
     from update_checker import check_for_update
     from break_manager import BreakManager
     from idle_manager import IdleManager
+    from meeting_confirm import create_meeting_question
     from hours_tracker import HoursTracker
     from update_handler import UpdateHandler
     from system_event_handler import SystemEventHandler
@@ -463,7 +465,16 @@ class SyncCoordinator:
 
         # Sub-managers (own their locks)
         self.break_mgr = BreakManager(sync_engine, tray, self.scheduler, config, reminder_manager)
-        self.idle_mgr = IdleManager(sync_engine, tray, aw, config)
+        # "Were you in a meeting?": asked only for a person-returned idle span;
+        # the session token is (logged in, owner_since) so a Yes is dropped if the
+        # person logged out or a different account took over meanwhile.
+        self.idle_mgr = IdleManager(
+            sync_engine, tray, aw, config,
+            meeting_question=create_meeting_question(
+                sync_engine, config,
+                lambda: (self.logged_in, getattr(sync_engine.queue, "owner_since", None)),
+            ),
+        )
         self.hours = HoursTracker(bf, sync_engine, tray)
 
         # Optional callback wired by the app for auth-error re-login

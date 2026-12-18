@@ -217,7 +217,8 @@ def test_resumes_when_a_call_starts_during_an_existing_idle_pause():
     reschedule.assert_called_once_with(idle_mgr.config.sync.interval_seconds)
     trigger_sync.assert_called_once_with("engaged_resume_sync")
     # The pre-call idle stretch is still recorded as idle (send_event=True path).
-    idle_mgr.sync_engine.send_idle_event.assert_called_once_with(idle_start)
+    idle_mgr.sync_engine.send_idle_event.assert_called_once()
+    assert idle_mgr.sync_engine.send_idle_event.call_args[0][0] == idle_start
 
     from src.ui.tray import TrayState
 
