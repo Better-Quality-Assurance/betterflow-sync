@@ -4,7 +4,7 @@
 #
 # The shared runtime pins live in requirements-core.txt; this file adds the
 # tray/desktop backends on top. The resolved set is the same as before the split
-# (#262) — tests/test_requirements_split.py pins that.
+# (#262); keep it that way.
 -r requirements-core.txt
 
 # Tray icon (all platforms).
