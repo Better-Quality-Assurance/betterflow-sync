@@ -7,8 +7,8 @@
 # Linux wheel and needs a C toolchain plus libgirepository/cairo headers, so
 # including it made the suite uninstallable in a clean container. No test
 # imports gi, pystray or Xlib: src/ imports them lazily inside functions, and
-# the tray tests patch src.ui.tray.pystray. tests/test_requirements_split.py
-# fails if any of the three comes back into this set.
+# the tray tests patch src.ui.tray.pystray. Rule: none of the three may come
+# back into this set.
 #
 # Desktop development (running the tray, building with PyInstaller) still uses
 # requirements-dev.txt, which carries the full runtime set.
