@@ -1984,15 +1984,20 @@ class SyncEngine:
                 datetime.now(timezone.utc)
             )
             # Same classify-and-score transform an ActivityWatch window event
-            # gets (not the AW gap-fill / call-detector steps), so these get the
+            # gets (not the AW gap-fill step; the call detector is fed just before), so these get the
             # activity classification and the client fraud score (they used to
             # upload as raw dicts with neither). The transform ids the event
             # ``<id>:0``, so ``win-inproc_<host>_<ms>`` becomes
             # ``win-inproc_<host>_<ms>:0`` (TASK-002178 item 3). Its returned
             # checkpoint is ignored: this stream's own checkpoint is committed
             # via ``window_pending`` after the confirmed send.
+            inproc_window_events = [AWEvent.from_dict(ev) for ev in window_events]
+            # #300 item 1: the call detector sees this stream too. Without it a
+            # meeting window in front never produced a call event and the idle
+            # manager's in-call suppression never fired on the device.
+            call_events.extend(self._detect_calls(inproc_window_events))
             transformed_window, _ = self._transform_and_checkpoint(
-                [AWEvent.from_dict(ev) for ev in window_events],
+                inproc_window_events,
                 self.window_source.bucket_id,
                 BUCKET_TYPE_WINDOW,
                 stats,
@@ -2211,6 +2216,26 @@ class SyncEngine:
         )
         return parsed
 
+    def _detect_calls(self, events: list) -> list[dict]:
+        """Feed window events to the call detector; returns the call events for
+        calls that just ended. The ONE feed: both the ActivityWatch window path
+        and the in-process window stream (#300 item 1) go through it, so a
+        meeting window in front keeps ``is_in_call()`` true either way."""
+        if not self._call_detector:
+            return []
+        out: list[dict] = []
+        for ev in events:
+            ce = self._call_detector.process_event(
+                app=ev.app or "",
+                title=ev.title or "",
+                url=ev.url,
+                timestamp=ev.timestamp,
+                duration=ev.duration,
+            )
+            if ce:
+                out.append(self._make_call_bf_event(ce))
+        return out
+
     def _sync_window_buckets(
         self, window_buckets: list, stats: "SyncStats", cycle: "_SyncCycleContext"
     ) -> tuple[list, list, list]:
@@ -2240,17 +2265,7 @@ class SyncEngine:
                     stats.gaps_filled += filled
 
                     # Feed raw events to call detector
-                    if self._call_detector:
-                        for ev in raw_events:
-                            ce = self._call_detector.process_event(
-                                app=ev.app or "",
-                                title=ev.title or "",
-                                url=ev.url,
-                                timestamp=ev.timestamp,
-                                duration=ev.duration,
-                            )
-                            if ce:
-                                call_events.append(self._make_call_bf_event(ce))
+                    call_events.extend(self._detect_calls(raw_events))
 
                     transformed, checkpoint = self._transform_and_checkpoint(
                         raw_events, bucket.id, bucket.type, stats, cycle
