@@ -215,6 +215,10 @@ class ClockJudgement(NamedTuple):
     #: added to every OTHER local-clock age cutoff the caller takes for this
     #: row, so all of them judge age against the same corrected time.
     now_shift: timedelta = timedelta(0)
+    #: The guard's answer for this row, None without a guard. Callers that
+    #: also act on the verdict reuse it rather than asking again, so one row
+    #: gets one answer per pass.
+    decision: Optional[ClockDecision] = None
 
 
 def storable_after_clock_correction(
@@ -229,35 +233,36 @@ def storable_after_clock_correction(
     A row recorded under a wrong computer clock is delivered at its corrected
     time (``ClockDecision.CORRECT``), so its age is the corrected age: a clock
     that was 8 days behind makes a fresh row look 8 days old, and evicting it
-    on the recorded time loses it before the correction applies (#336).
+    on the recorded time loses it before the correction applies (#336). A
+    clock that was 8 days AHEAD makes a 7.5-day-old row look fresh, while
+    the send path corrects it to 7.5 days and the server refuses it.
 
     ONE rule, not a second copy: the row is put to the same ``clock_guard``
     (``SyncEngine._clock_decision_for_row``) the send path and the dead-letter
     replay use. A CORRECT verdict moves the row's time; any other verdict, or
     no guard, keeps the recorded time (a row the ledger cannot place is
-    evicted exactly as before). Asked only when the as-recorded check fails,
-    so a storable row never costs a ledger lookup.
+    judged exactly as before). With a guard, EVERY row is asked, a storable-
+    looking one too: one ledger lookup per row (in memory, under its lock),
+    because no as-recorded answer can stand in for the corrected one.
 
     "Now" is the corrected time too (``ClockDecision.now_offset``): a clock
     set 8 days AHEAD makes a 2-day-old row look 10 days old against the local
     clock, while the send path, judging against real time, sends it. The
     cutoff is shifted by the same correction decide() uses, so the two agree.
-    Only in that direction: a clock BEHIND makes rows look younger, which
-    passes the as-recorded check and costs at most a reversible delay (the
-    server answers ``too_old``), never an eviction or a terminal mark.
 
-    Returns a ``ClockJudgement``: ``(storable, event_as_judged, settled)``;
-    ``event_as_judged`` is the corrected copy when a correction applied, else
-    ``ev`` itself. ``settled`` is False on a DEFER verdict: every caller that
-    would act IRREVERSIBLY on an unstorable answer (the replay's terminal
-    mark) must skip the row instead.
+    Returns a ``ClockJudgement``: ``(storable, judged, settled, now_shift,
+    decision)``;
+    ``judged`` is the corrected copy when a correction applied, else ``ev``
+    itself. ``settled`` is False on a DEFER verdict or an unconfirmed "now":
+    every caller that would act IRREVERSIBLY on an unstorable answer (the
+    replay's terminal mark) must skip the row instead.
     """
-    if is_event_storable(ev, stale_cutoff=stale_cutoff):
-        return ClockJudgement(True, ev)
     if clock_guard is None or not isinstance(ev, dict):
-        return ClockJudgement(False, ev)
+        return ClockJudgement(is_event_storable(ev, stale_cutoff=stale_cutoff), ev)
     decision = clock_guard(ev, last_error)
-    now_offset = decision.now_offset
+    # A guard answer without a "now" correction is no answer about now:
+    # unsettled (fail closed), never a terminal step on age.
+    now_offset = getattr(decision, "now_offset", None)
     settled = decision.verdict is not Verdict.DEFER and now_offset is not None
     now_shift = timedelta(seconds=now_offset or 0.0)
     judged = ev
@@ -265,7 +270,7 @@ def storable_after_clock_correction(
         judged = corrected_copy(ev, decision.offset)
     return ClockJudgement(
         is_event_storable(judged, stale_cutoff=stale_cutoff + now_shift),
-        judged, settled, now_shift,
+        judged, settled, now_shift, decision,
     )
 
 
@@ -1432,9 +1437,11 @@ class OfflineQueue:
                 # 7-day-old row at the queue head would poison every batch it
                 # rides in. Like every dead-letter row, it does not survive a
                 # sign-in to a DIFFERENT account (bind_account discards them).
-                storable, judged, _settled, now_shift = storable_after_clock_correction(
-                    ev, row_error, stale_cutoff=stale_cutoff,
-                    clock_guard=clock_guard,
+                storable, judged, _settled, now_shift, _decision = (
+                    storable_after_clock_correction(
+                        ev, row_error, stale_cutoff=stale_cutoff,
+                        clock_guard=clock_guard,
+                    )
                 )
                 if storable:
                     continue
@@ -1907,9 +1914,11 @@ class OfflineQueue:
                     # healthy neighbours to the drop ceiling; the re-eviction
                     # restamped ``dropped_at``, restarting the cooldown, so the
                     # loop repeated every 30 min for the full retention window.
-                    storable, judged, settled, now_shift = storable_after_clock_correction(
-                        ev, row[4], stale_cutoff=stale_cutoff,
-                        clock_guard=clock_guard,
+                    storable, judged, settled, now_shift, decision = (
+                        storable_after_clock_correction(
+                            ev, row[4], stale_cutoff=stale_cutoff,
+                            clock_guard=clock_guard,
+                        )
                     )
                     if not storable and not settled:
                         # The clock ledger cannot place this row yet (DEFER),
@@ -1949,7 +1958,8 @@ class OfflineQueue:
                             terminal_ids.append(dead_id)
                         continue
                     if clock_guard is not None:
-                        decision = clock_guard(ev, row[4])
+                        # Asked once, in storable_after_clock_correction
+                        # (every row with a guard is asked there).
                         if decision.verdict is Verdict.HOLD:
                             clock_held.append((dead_id, decision.reason, row[4]))
                             continue

@@ -2139,3 +2139,75 @@ def test_a_refusal_the_owners_offset_cannot_explain_is_held():
     r.tick(30); r.read(); r.tick(30); r.read()
     assert r.ledger.decide(ev, prior_too_new=True, refused_under=mark).verdict is Verdict.HOLD
     assert r.ledger.decide(ev).verdict is Verdict.PASS   # control: no refusal
+
+
+# -- audit round 5, finding 2: a row recorded under a clock that WAS ahead ----
+
+
+def _recorded_ahead_then_fixed(days_after_fix):
+    """Clock 8 days AHEAD (confirmed). An event is recorded offline (never
+    sent, so no too_new marker). The clock is then fixed (wall -8 days) and
+    confirmed, and ``days_after_fix`` real days pass. The row LOOKS fresh
+    (recorded age about 0) while its true age is ``days_after_fix``."""
+    r = _Rig()
+    r.wall[0] += 8 * _DAY
+    r.off = -8 * _DAY
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    ev = r.ev("ahead", r.wall[0] - 20, duration=10)
+    r.tick(30); r.ledger.observe()
+    r.wall[0] -= 8 * _DAY; r.mono[0] += 30; r.ledger.observe(); r.off = 0.0
+    r.tick(30); r.read(); r.tick(30); r.read()
+    for _ in range(int(days_after_fix * 24)):
+        r.tick(3600); r.ledger.observe()
+    r.tick(30); r.read(); r.tick(30); r.read()
+    return r, ev
+
+
+def _assert_send_path_corrects_it_past_retention(r, ev):
+    from src.sync.clock_skew import Verdict
+
+    d = r.ledger.decide(ev)
+    assert d.verdict is Verdict.CORRECT, d
+    true_ts = datetime.fromisoformat(ev["timestamp"]) + timedelta(seconds=d.offset)
+    assert (_now(r) - true_ts) > timedelta(days=7)   # the server refuses it too_old
+
+
+def test_a_row_recorded_ahead_and_now_too_old_is_evicted_like_the_send_path_judges_it():
+    r, ev = _recorded_ahead_then_fixed(7.5)
+    _assert_send_path_corrects_it_past_retention(r, ev)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
+    assert out["count"] == 1, ("the send path corrects it to 7.5 days old; eviction kept it", out)
+
+
+def test_a_dropped_row_recorded_ahead_and_now_too_old_is_a_benign_flush():
+    r, ev = _recorded_ahead_then_fixed(7.5)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    ids = [x.id for x in q.dequeue(batch_size=10)]
+    for _ in range(5):
+        q.increment_retry(ids, "too_old")
+    out = q.failed_event_summary(now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
+    assert out["real_loss_count"] == 0 and out["unstorable_count"] == 1, out
+
+
+def test_a_dead_letter_recorded_ahead_and_now_too_old_is_not_replayed():
+    r, ev = _recorded_ahead_then_fixed(7.5)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, ev, "too_old")
+    st = q.requeue_storable_dead_letter(
+        now=_now(r), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e))
+    assert st["requeued"] == 0, ("stale-after-correction row resurrected", st)
+
+
+def test_a_row_recorded_ahead_still_inside_retention_is_kept():
+    """Control: 5 days after the fix the corrected row is 5 days old,
+    storable, so nothing evicts it."""
+    r, ev = _recorded_ahead_then_fixed(5)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
+    assert out["count"] == 0 and q.size() == 1, out
+
