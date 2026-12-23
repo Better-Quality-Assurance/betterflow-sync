@@ -20,8 +20,9 @@ measurement into three decisions:
   clock). It waits in the offline queue for the next heartbeat.
 * **Hold** an event whose true time can never be established (recorded
   before this agent could measure the clock during a skew episode, or across
-  a clock change, or rejected by the server as dated in the future with no
-  offset to explain it). Held events are kept in the dead-letter table marked
+  a clock change, or rejected by the server as dated in the future: when
+  the refusal happened is not kept, so no measured offset can be shown to
+  explain it). Held events are kept in the dead-letter table marked
   terminal, with a reason, and are never replayed: a lost hour is visible in
   ``dead_letter_count``; an hour credited to the wrong day is not.
 
@@ -862,6 +863,19 @@ class ClockLedger:
                 owner = self._gap_owner_locked(start)
             else:
                 owner = None
+
+            if owner is not None and owner.stable and prior_too_new:
+                # The server found this row dated in the future when it was
+                # sent. A right clock cannot have recorded it, and a wrong one
+                # explains it only by an offset at least as large as the
+                # row's lead over the server AT THE REFUSAL, which is not
+                # stored: a row refused under +8 days lands inside a +3 day
+                # segment's wall range once that clock passes its timestamp,
+                # and "correcting" it by -3 days still misdates it by 5. A
+                # segment covering it in wall time is therefore not evidence
+                # of its true time: held, never sent.
+                why = "rejected by the server as dated in the future"
+                return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
 
             if owner is not None and owner.stable:
                 offset = owner.offset if is_skewed_offset(owner.offset) else 0.0

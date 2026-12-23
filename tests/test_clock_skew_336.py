@@ -1647,3 +1647,54 @@ def test_a_later_segment_with_the_same_offset_is_not_ambiguous():
     r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
     d = r.ledger.decide(r.ev("tail", tail, 5))
     assert d.verdict is Verdict.CORRECT and abs(d.offset + 7200.0) < 1, d
+
+
+# -- round 4, finding B: a too_new refusal outranks a segment that covers it --
+
+
+def test_too_new_row_is_not_replayed_when_a_healthy_running_segment_reaches_its_date():
+    """A pre-upgrade row the server refused as too_new is dated two days
+    ahead. The agent runs on a right clock until the wall clock passes that
+    date: the healthy segment now covers it, but a right clock cannot have
+    recorded a row the server found in the future. Was: PASS."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    row = r.ev("dev20-row", r.wall[0] + 2 * 86400, 60)
+    for _ in range(3 * 24):
+        r.tick(3600); r.ledger.observe(); r.read()
+    d = r.ledger.decide(row, prior_too_new=True)
+    assert d.verdict is Verdict.HOLD, d
+    assert r.ledger.decide(row).verdict is Verdict.PASS   # control: no refusal
+
+
+def test_too_new_row_from_an_earlier_bigger_skew_is_not_corrected_by_the_current_one():
+    """Refused under +8 days before the upgrade; the clock is +3 days ahead
+    now and its segment's wall range has reached the row's timestamp.
+    Correcting by -3 days would still put it 5 days in the future of its
+    true time. Was: CORRECT by -258000s."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    row = r.ev("dev20-17dec", r.wall[0] + 3600, 60)
+    for _ in range(3):
+        r.tick(3600); r.ledger.observe(); r.read()
+    d = r.ledger.decide(row, prior_too_new=True)
+    assert d.verdict is Verdict.HOLD, d
+
+
+def test_engine_does_not_replay_a_too_new_dead_letter_onto_its_wrong_day(tmp_path):
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    row = r.ev("dev20", r.wall[0] + 2 * 86400, 60)
+    eng = _engine(tmp_path)
+    _dead_letter_one(eng.queue, row, "1 event(s) rejected: too_new")
+    assert eng.queue.dead_letter_count() == 1
+    for _ in range(3 * 24):
+        r.tick(3600); r.ledger.observe(); r.read()
+    eng._clock = r.ledger
+    _drain(eng); _drain(eng)
+    assert "dev20" not in _sent(eng), "too_new row replayed onto the day its wrong timestamp names"
