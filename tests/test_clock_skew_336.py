@@ -1248,26 +1248,25 @@ def test_a_corrected_row_that_is_still_too_old_is_evicted():
     assert out["count"] == 1
 
 
-def test_the_drain_evicts_with_the_clock_decision_of_the_send_path():
+def test_the_drain_evicts_with_the_clock_decision_of_the_send_path(tmp_path):
     """_process_queue hands the engine's own per-row clock decision to the
     eviction, so a correctable row survives the cycle's eviction step."""
     import inspect
     from src.sync import sync_engine
 
     seen = {}
-    with tempfile.TemporaryDirectory() as d:
-        engine = _engine(Path(d))
-        real = engine.queue.evict_unstorable
+    engine = _engine(tmp_path)
+    real = engine.queue.evict_unstorable
 
-        def spy(**kw):
-            seen.update(kw)
-            return real(**kw)
+    def spy(**kw):
+        seen.update(kw)
+        return real(**kw)
 
-        engine.queue.evict_unstorable = spy
-        try:
-            _drain(engine)
-        finally:
-            engine.queue.close()  # Windows cannot delete an open sqlite file
+    engine.queue.evict_unstorable = spy
+    try:
+        _drain(engine)
+    finally:
+        engine.queue.close()
     assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
 
 
@@ -1324,19 +1323,18 @@ def test_unmeasured_run_ended_by_a_clock_set_back_is_held_despite_healthy_neighb
     assert decision.verdict is Verdict.HOLD, decision
 
 
-def test_a_stuck_head_batch_of_correctable_rows_is_not_shed_as_unstorable():
+def test_a_stuck_head_batch_of_correctable_rows_is_not_shed_as_unstorable(tmp_path):
     """_batch_has_storable_activity decides whether a stuck head batch is shed
     toward the drop; a batch the ledger will correct is live activity."""
     r, ev = _clock_set_forward_eight_days()
-    with tempfile.TemporaryDirectory() as d:
-        engine = _engine(Path(d))
-        engine._clock = r.ledger
-        try:
-            assert engine._batch_has_storable_activity([ev], now=_now(r)) is True
-            assert engine._batch_has_storable_activity(
-                [dict(ev, bucket_id="")], now=_now(r)) is False
-        finally:
-            engine.queue.close()  # Windows cannot delete an open sqlite file
+    engine = _engine(tmp_path)
+    engine._clock = r.ledger
+    try:
+        assert engine._batch_has_storable_activity([ev], now=_now(r)) is True
+        assert engine._batch_has_storable_activity(
+            [dict(ev, bucket_id="")], now=_now(r)) is False
+    finally:
+        engine.queue.close()
 
 
 def test_the_drop_report_does_not_count_a_correctable_row_as_unstorable():
@@ -1371,21 +1369,20 @@ def test_an_overlong_corrected_row_is_reported_as_real_loss_not_a_benign_flush()
     assert out["count"] == 1 and out["real_loss_count"] == 1, out
 
 
-def test_the_drop_report_in_the_drain_uses_the_engines_clock_decision():
+def test_the_drop_report_in_the_drain_uses_the_engines_clock_decision(tmp_path):
     seen = {}
-    with tempfile.TemporaryDirectory() as d:
-        engine = _engine(Path(d))
-        real = engine.queue.failed_event_summary
+    engine = _engine(tmp_path)
+    real = engine.queue.failed_event_summary
 
-        def spy(*a, **kw):
-            seen.update(kw)
-            return real(*a, **kw)
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
 
-        engine.queue.failed_event_summary = spy
-        try:
-            _drain(engine)
-        finally:
-            engine.queue.close()  # Windows cannot delete an open sqlite file
+    engine.queue.failed_event_summary = spy
+    try:
+        _drain(engine)
+    finally:
+        engine.queue.close()
     assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
 
 
