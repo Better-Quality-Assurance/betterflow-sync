@@ -1545,3 +1545,105 @@ def test_a_clock_set_back_a_little_during_a_sleep_is_not_proved():
     r.tick(3600, sleep=True); r.wall[0] -= 30; r.ledger.observe()
     r.tick(30); r.read(); r.tick(30); r.read()
     assert not r.ledger.decide(ev).verdict.sends
+
+
+# -- round 4 (pre-merge audit): the fix lands while the agent is NOT running --
+
+_DEV20_SKEW = -258000.0  # device 20: computer ~71.7h AHEAD
+
+
+def _long_skew_episode(r, days=4):
+    r.off = _DEV20_SKEW
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    for _ in range(days * 24):
+        r.tick(3600); r.ledger.observe(); r.read()
+
+
+def _fixed_at_reboot(r, skew):
+    """Quit, the clock is fixed while the agent is off (NTP at boot), and the
+    agent relaunches 10 minutes later on a right clock. Returns the wall time
+    of an event ActivityWatch recorded after the fix, before the relaunch."""
+    payload = r.saved["p"]
+    r.wall[0] = r.wall[0] + skew + 600
+    r.mono[0] = 50.0
+    r.cont[0] = 50.0
+    r.off = 0.0
+    r.new_ledger(payload)
+    recorded = r.wall[0] - 300
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    return recorded
+
+
+def _never_sent_at_a_wrong_time(decision, recorded_true_time, recorded_wall):
+    """HOLD and DEFER are acceptable for an ambiguous event; a send is
+    acceptable only at the event's true time."""
+    from src.sync.clock_skew import Verdict
+
+    if not decision.verdict.sends:
+        return True
+    offset = decision.offset if decision.verdict is Verdict.CORRECT else 0.0
+    return abs(recorded_wall + offset - recorded_true_time) <= 60
+
+
+def test_fix_at_reboot_after_long_episode_never_misdates():
+    """Reviewer A (round 4). The saved skewed segment covers wall times after
+    the fix through its shutdown tail; the right-clock segment starts only at
+    relaunch. The event between the two must not be corrected by the old
+    skew (sent 71.7h early): both settings could have recorded it, so it is
+    held. Was: CORRECT by -258000s."""
+    r = _Rig()
+    _long_skew_episode(r)
+    rec = _fixed_at_reboot(r, _DEV20_SKEW)
+    d1 = r.ledger.decide(r.ev("between-fix-and-relaunch", rec, 60))
+    assert _never_sent_at_a_wrong_time(d1, rec, rec), d1   # true time == recorded
+    # After the relaunch: both segments cover its wall time (the escalated
+    # "hold up to S of right-clock time" case); only "never misdated" is
+    # asserted here.
+    r.tick(600); r.ledger.observe()
+    at = r.wall[0] - 120
+    d2 = r.ledger.decide(r.ev("after-relaunch", at, 60))
+    assert _never_sent_at_a_wrong_time(d2, at, at), d2
+
+
+def test_short_skew_fixed_at_reboot_never_misdates():
+    r = _Rig()
+    r.off = -7200.0  # 2h ahead
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    for _ in range(5):
+        r.tick(3600); r.ledger.observe(); r.read()
+    rec = _fixed_at_reboot(r, -7200.0)
+    d = r.ledger.decide(r.ev("x", rec, 60))
+    assert _never_sent_at_a_wrong_time(d, rec, rec), d
+
+
+def test_engine_drain_does_not_send_a_post_fix_event_three_days_early(tmp_path):
+    r = _Rig()
+    _long_skew_episode(r)
+    rec = _fixed_at_reboot(r, _DEV20_SKEW)
+    eng = _engine(tmp_path)
+    eng._clock = r.ledger
+    eng.queue.enqueue([r.ev("between", rec, 60)])
+    _drain(eng)
+    sent = _sent(eng)
+    if "between" in sent:
+        assert sent["between"] == datetime.fromtimestamp(rec, tz=timezone.utc), sent
+
+
+def test_a_later_segment_with_the_same_offset_is_not_ambiguous():
+    """Control for the fix above: a restart where the clock was NOT changed
+    (same skew on both sides) keeps correcting the event in the old
+    segment's shutdown tail."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.off = -7200.0
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    for _ in range(5):
+        r.tick(3600); r.ledger.observe(); r.read()
+    tail = r.wall[0] + 100   # recorded in the last cycle before the quit
+    payload = r.saved["p"]
+    r.wall[0] += 600; r.mono[0] = 50.0; r.cont[0] = 50.0
+    r.new_ledger(payload)
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    d = r.ledger.decide(r.ev("tail", tail, 5))
+    assert d.verdict is Verdict.CORRECT and abs(d.offset + 7200.0) < 1, d

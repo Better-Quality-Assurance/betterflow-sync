@@ -319,6 +319,15 @@ def _duration(event: dict) -> float:
     return max(0.0, float(value))
 
 
+def _fits_true_gap(start: float, offset: float, before: _Segment, after: _Segment) -> bool:
+    """THE "could this setting have recorded it?" test for an event between
+    two settings: under ``offset`` its true time must fall between
+    ``before``'s true end and ``after``'s true start (both measured)."""
+    lo = before.end + before.offset - AGREEMENT_SECONDS
+    hi = after.start + after.offset + AGREEMENT_SECONDS
+    return lo <= start + offset <= hi
+
+
 class ClockLedger:
     """Thread-safe record of the computer clock's measured offsets.
 
@@ -748,14 +757,47 @@ class ClockLedger:
         for a, b in zip(segs, segs[1:]):
             if a.end is None or not (a.stable and b.stable):
                 continue
-            lo = a.end + a.offset - AGREEMENT_SECONDS
-            hi = b.start + b.offset + AGREEMENT_SECONDS
             for seg in (a, b):
-                if lo <= start + seg.offset <= hi and seg not in owners:
+                if _fits_true_gap(start, seg.offset, a, b) and seg not in owners:
                     owners.append(seg)
         if len(owners) != 1:
             return None
         return owners[0]
+
+    def _later_setting_could_own_locked(self, owner: _Segment, start: float) -> bool:
+        """``owner`` is the only segment whose WALL range covers an event, but
+        a later setting with a reading could have recorded it too. A segment saved
+        by a process that quit covers wall times past its end (the shutdown
+        tail, the growing end of a skewed clock), while the next setting is
+        only seen from the relaunch on: a clock fixed while the agent was not
+        running leaves events between the fix and the relaunch that fit both.
+        The test is ``_gap_owner_locked``'s: a later setting ``b`` could own
+        the event when ``start + b.offset`` falls between the owner's true end
+        and ``b``'s true start. Settings that agree on the offset give the
+        same true time either way, so they are never ambiguous.
+
+        Unlike ``_gap_owner_locked`` (which PICKS an owner and so needs both
+        settings confirmed), any reading of ``b`` counts here, an unconfirmed
+        one included: this only ever withholds a send, and a single reading
+        is already evidence the clock was set differently."""
+        if owner.end is None or owner.offset is None:
+            return False
+        later = None
+        for i, seg in enumerate(self._segments):
+            if seg is owner:
+                later = self._segments[i + 1:]
+                break
+        if later is None:
+            # Unreachable (owner comes from this list under the same lock);
+            # if it ever happens, ambiguous is the safe answer: held.
+            logger.warning("Clock ledger: owning segment not in the ledger; holding")
+            return True
+        for b in later:
+            if b.offset is None or abs(b.offset - owner.offset) <= AGREEMENT_SECONDS:
+                continue
+            if _fits_true_gap(start, b.offset, owner, b):
+                return True
+        return False
 
     def decide(self, event: object, *, prior_too_new: bool = False) -> ClockDecision:
         """What to do with one event before it goes on the wire.
@@ -811,6 +853,11 @@ class ClockLedger:
             candidates = [s for s in self._segments if s.covers(start, end, w)]
             if len(candidates) == 1:
                 owner: Optional[_Segment] = candidates[0]
+                if self._later_setting_could_own_locked(owner, start):
+                    # Two clock settings fit and they disagree on the true
+                    # time: held, never corrected by the wrong one.
+                    why = "the computer clock was changed while the agent was not running"
+                    return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
             elif not candidates:
                 owner = self._gap_owner_locked(start)
             else:
