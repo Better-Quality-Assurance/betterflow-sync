@@ -2211,3 +2211,52 @@ def test_a_row_recorded_ahead_still_inside_retention_is_kept():
     out = q.evict_unstorable(now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
     assert out["count"] == 0 and q.size() == 1, out
 
+
+
+# -- audit round 5, item 3: witnesses for the "now" corrections ---------------
+
+
+def test_an_overlong_row_evicted_under_an_ahead_clock_is_real_loss():
+    """Recorded 2 days ago under a right clock, over-long duration (evicted
+    for size). The current clock is 8 days ahead, confirmed. Recent activity
+    lost for size is real loss, not a benign stale flush: the loss/benign
+    split judges age against the corrected now (queue eviction)."""
+    r, ev = _queued_then_clock_set_ahead(confirm=True)
+    ev = dict(ev, duration=10 ** 9)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
+    assert out["count"] == 1 and out["real_loss_count"] == 1, out
+
+
+def test_the_replay_terminal_cutoff_uses_the_corrected_now():
+    """Current clock 8 days ahead (confirmed). A dead-letter row recorded 9
+    REAL days ago under a right clock: 17 days old against the local clock
+    (past the 14-day terminal mark), 9 days old in real time (inside it)."""
+    r, ev = _queued_then_clock_set_ahead(confirm=True)
+    old = _event("nine", datetime.fromisoformat(ev["timestamp"]) - timedelta(days=7))
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, old, "boom")
+    q.requeue_storable_dead_letter(
+        now=_now(r), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e))
+    assert [t for t, _ in _terminal(q)] == [0]
+
+
+def test_an_unmeasurable_clock_still_marks_ancient_rows_terminal():
+    """A heartbeat that never carries server_time (unmeasurable clock) is
+    handled as before #336: "now" is the local clock (correction 0, not
+    unknown), so a 30-day-old dead letter is marked terminal rather than
+    re-scanned forever."""
+    r = _Rig()
+    r.ledger.observe()
+    for _ in range(3):
+        r.tick(30); r.ledger.note_unusable_reading()
+    old = _event("old", _now(r) - timedelta(days=30))
+    assert r.ledger.decide(old).now_offset == 0.0
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, old, "boom")
+    q.requeue_storable_dead_letter(
+        now=_now(r), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e))
+    assert [t for t, _ in _terminal(q)] == [1]
