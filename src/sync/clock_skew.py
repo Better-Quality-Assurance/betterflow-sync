@@ -968,8 +968,14 @@ class ClockLedger:
         # judging "dated in the future" (a terminal HOLD) against an
         # unconfirmed clock would hold good events right after someone
         # sets the clock, so those cases wait instead.
+        # Deliberately NOT _now_offset_locked (ClockDecision.now_offset, the
+        # queue's day-scale age correction): the future-dated test needs the
+        # RAW reading, an in-tolerance one included (rounding it to 0.0 moves
+        # the HOLD boundary by up to SKEW_TOLERANCE_SECONDS against the
+        # server's own), and no reading at all on an unmeasurable clock
+        # (where now_offset is 0.0) so nothing there is held as "future".
         cur_ok = open_seg is not None and open_seg.stable
-        now_offset = open_seg.offset if cur_ok else None
+        current_reading = open_seg.offset if cur_ok else None
         waiting = open_seg is not None and not cur_ok and not open_seg.unmeasurable
 
         def wait_or(verdict: ClockDecision, why: str) -> ClockDecision:
@@ -1015,8 +1021,8 @@ class ClockLedger:
         if owner is not None and owner.stable:
             offset = owner.offset if is_skewed_offset(owner.offset) else 0.0
             true_start = start + offset
-            if now_offset is not None:
-                if true_start > w + now_offset + SKEW_TOLERANCE_SECONDS:
+            if current_reading is not None:
+                if true_start > w + current_reading + SKEW_TOLERANCE_SECONDS:
                     return ClockDecision(
                         Verdict.HOLD,
                         reason="dated in the future even after clock correction",
@@ -1067,14 +1073,14 @@ class ClockLedger:
 
         # No sign of a wrong clock: send as recorded, unless it is dated
         # in the future, which a correct clock cannot record.
-        if now_offset is None:
+        if current_reading is None:
             if start > w + SKEW_TOLERANCE_SECONDS and waiting:
                 return ClockDecision(
                     Verdict.DEFER,
                     reason="dated ahead of this computer's clock; checking the time first",
                 )
             return ClockDecision(Verdict.PASS)
-        if start > w + now_offset + SKEW_TOLERANCE_SECONDS:
+        if start > w + current_reading + SKEW_TOLERANCE_SECONDS:
             return ClockDecision(Verdict.HOLD, reason="dated in the future")
         return ClockDecision(Verdict.PASS)
 
