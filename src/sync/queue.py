@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 try:
     from ..config import Config, MAX_QUEUE_SIZE
@@ -194,13 +194,28 @@ def is_event_storable(ev: object, *, stale_cutoff: datetime) -> bool:
     return True
 
 
+class ClockJudgement(NamedTuple):
+    """What ``storable_after_clock_correction`` found for one row."""
+
+    #: The server would accept the row at the time it will be sent.
+    storable: bool
+    #: The row as it will be sent (the corrected copy under CORRECT).
+    judged: object
+    #: False when the clock ledger could not place the row YET (DEFER: the
+    #: current clock setting is still being measured). Its age is then judged
+    #: as recorded, which is fine for a REVERSIBLE step (eviction moves the
+    #: row to the dead-letter table, where the replay finds it again) and
+    #: wrong for an IRREVERSIBLE one: the next heartbeat may well correct it.
+    settled: bool = True
+
+
 def storable_after_clock_correction(
     ev: object,
     last_error: Optional[str],
     *,
     stale_cutoff: datetime,
     clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]],
-) -> tuple[bool, object]:
+) -> ClockJudgement:
     """``is_event_storable`` judged at the time the row will be SENT at.
 
     A row recorded under a wrong computer clock is delivered at its corrected
@@ -215,18 +230,21 @@ def storable_after_clock_correction(
     place is evicted exactly as before). Asked only when the as-recorded
     check fails, so a storable row never costs a ledger lookup.
 
-    Returns ``(storable, event_as_judged)``; the second item is the corrected
-    copy when a correction applied, else ``ev`` itself.
+    Returns a ``ClockJudgement``: ``(storable, event_as_judged, settled)``;
+    ``event_as_judged`` is the corrected copy when a correction applied, else
+    ``ev`` itself. ``settled`` is False on a DEFER verdict: every caller that
+    would act IRREVERSIBLY on an unstorable answer (the replay's terminal
+    mark) must skip the row instead.
     """
     if is_event_storable(ev, stale_cutoff=stale_cutoff):
-        return True, ev
+        return ClockJudgement(True, ev)
     if clock_guard is None or not isinstance(ev, dict):
-        return False, ev
+        return ClockJudgement(False, ev)
     decision = clock_guard(ev, last_error)
     if decision.verdict is not Verdict.CORRECT:
-        return False, ev
+        return ClockJudgement(False, ev, settled=decision.verdict is not Verdict.DEFER)
     corrected = corrected_copy(ev, decision.offset)
-    return is_event_storable(corrected, stale_cutoff=stale_cutoff), corrected
+    return ClockJudgement(is_event_storable(corrected, stale_cutoff=stale_cutoff), corrected)
 
 
 def normalized_project_id(value: object) -> Optional[int]:
@@ -1359,7 +1377,15 @@ class OfflineQueue:
                 except (json.JSONDecodeError, TypeError):
                     # Unparseable payload → can never be stored → evict it.
                     ev = None
-                storable, judged = storable_after_clock_correction(
+                # A DEFER row (not ``settled``) is still evicted on its
+                # recorded age: eviction is reversible for the account that
+                # recorded it (the row moves to the dead-letter table and the
+                # replay, which never marks an unsettled row terminal, brings
+                # it back once the clock is confirmed), and keeping a
+                # 7-day-old row at the queue head would poison every batch it
+                # rides in. Like every dead-letter row, it does not survive a
+                # sign-in to a DIFFERENT account (bind_account discards them).
+                storable, judged, _settled = storable_after_clock_correction(
                     ev, row_error, stale_cutoff=stale_cutoff,
                     clock_guard=clock_guard,
                 )
@@ -1832,10 +1858,17 @@ class OfflineQueue:
                     # healthy neighbours to the drop ceiling; the re-eviction
                     # restamped ``dropped_at``, restarting the cooldown, so the
                     # loop repeated every 30 min for the full retention window.
-                    storable, judged = storable_after_clock_correction(
+                    storable, judged, settled = storable_after_clock_correction(
                         ev, row[4], stale_cutoff=stale_cutoff,
                         clock_guard=clock_guard,
                     )
+                    if not storable and not settled:
+                        # The clock ledger cannot place this row yet (DEFER):
+                        # its recorded age may be the age of a wrong clock,
+                        # and the next heartbeat may correct it. A terminal
+                        # mark is irreversible, so the row waits for a later
+                        # cycle instead.
+                        continue
                     if not storable:
                         # Mark - never delete - a row the server can never
                         # accept again, so it leaves the candidate ordering

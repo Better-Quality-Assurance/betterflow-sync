@@ -1698,3 +1698,80 @@ def test_engine_does_not_replay_a_too_new_dead_letter_onto_its_wrong_day(tmp_pat
     eng._clock = r.ledger
     _drain(eng); _drain(eng)
     assert "dev20" not in _sent(eng), "too_new row replayed onto the day its wrong timestamp names"
+
+
+# -- round 4, finding C: DEFER never leads to an irreversible mark -----------
+
+_DAY = 86400.0
+
+
+def _behind_20d_then_fixed(sleep_after_fix: bool):
+    """Clock 20 days behind (stable), one event, then the clock is fixed.
+    Without ``sleep_after_fix`` the new setting is not confirmed yet (the
+    DEFER window); with it, it is confirmed and then the lid closes for an
+    hour, so the setting after the wake is unconfirmed again."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.wall[0] -= 20 * _DAY
+    r.off = 20 * _DAY
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    ev = r.ev("late", r.wall[0] - 20, duration=10)
+    r.tick(30); r.ledger.observe()
+    r.wall[0] += 20 * _DAY; r.mono[0] += 30; r.ledger.observe(); r.off = 0.0
+    if sleep_after_fix:
+        r.tick(30); r.read(); r.tick(30); r.read()
+        assert r.ledger.decide(ev).verdict is Verdict.CORRECT
+        r.tick(3600, sleep=True); r.ledger.observe()
+    assert r.ledger.decide(ev).verdict is Verdict.DEFER
+    return r, ev
+
+
+def _replay_dead_letter(r, ev):
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, ev, "boom")
+    q.requeue_storable_dead_letter(
+        now=_now(r), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e),
+    )
+    return q
+
+
+def test_replay_in_the_defer_window_after_a_clock_fix_does_not_terminal_a_correctable_row():
+    """Recorded 20 days ago by the wall clock, fresh once corrected. Right
+    after the fix the ledger DEFERs; the replay used to judge the row by its
+    recorded age and mark it terminal, one cycle before it would CORRECT."""
+    from src.sync.clock_skew import Verdict
+
+    r, ev = _behind_20d_then_fixed(sleep_after_fix=False)
+    assert r.ledger.decide(ev).verdict is Verdict.DEFER
+    q = _replay_dead_letter(r, ev)
+    assert [t for t, _ in _terminal(q)] == [0], "correctable row marked terminal during DEFER"
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(ev).verdict is Verdict.CORRECT
+
+
+def test_replay_after_a_wake_does_not_terminal_a_correctable_row():
+    r, ev = _behind_20d_then_fixed(sleep_after_fix=True)
+    q = _replay_dead_letter(r, ev)
+    assert [t for t, _ in _terminal(q)] == [0], "correctable row marked terminal after a sleep"
+
+
+def test_replay_after_confirmation_requeues_the_corrected_row():
+    """Control: once the new setting is confirmed the row is replayed."""
+    r, ev = _behind_20d_then_fixed(sleep_after_fix=False)
+    r.tick(30); r.read(); r.tick(30); r.read()
+    q = _replay_dead_letter(r, ev)
+    assert _terminal(q) == [] and q.size() == 1
+
+
+def test_replay_still_marks_an_old_row_terminal_on_a_pass_verdict():
+    """Control: a PASS (or no guard) row past retention is still marked."""
+    from src.sync.clock_skew import ClockDecision, Verdict
+
+    old = _event("old", datetime.now(timezone.utc) - timedelta(days=30))
+    for guard in (None, lambda e, err: ClockDecision(Verdict.PASS)):
+        q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+        _dead_letter_one(q, old, "boom")
+        q.requeue_storable_dead_letter(min_dead_age_seconds=0, clock_guard=guard)
+        assert [t for t, _ in _terminal(q)] == [1], guard
