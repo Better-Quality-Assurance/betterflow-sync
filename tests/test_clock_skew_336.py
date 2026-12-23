@@ -2260,3 +2260,54 @@ def test_an_unmeasurable_clock_still_marks_ancient_rows_terminal():
         now=_now(r), min_dead_age_seconds=0,
         clock_guard=lambda e, err: r.ledger.decide(e))
     assert [t for t, _ in _terminal(q)] == [1]
+
+
+# -- 10. round 6: a refusal mark survives its segment being merged ----------
+
+def _refused_on_restart_after_a_long_gap(gap_days: float):
+    """Device 20 ran with the ledger (clock +258000 s, measured), then sat
+    unused for ``gap_days`` with the same clock setting. On restart the
+    measure-first heartbeat fails, a live event goes out as recorded and is
+    refused too_new under the new segment S0. Two good heartbeats then
+    measure the SAME offset, so S0 merges into the old segment."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    r.tick(600); r.ledger.observe()
+    persisted = r.saved["p"]
+    r.tick(gap_days * _DAY)
+    r.new_ledger(persisted)
+    r.ledger.observe()
+    r.tick(30)                                   # measure-first heartbeat failed
+    ev = r.ev("live", r.wall[0] - 10, 5)
+    assert r.ledger.decide(ev).verdict is Verdict.PASS   # sent as recorded
+    mark = r.ledger.refusal_mark()
+    r.tick(60); r.ledger.observe(); r.read(); r.tick(60); r.read()
+    return r, ev, mark
+
+
+def test_a_refusal_under_a_segment_merged_into_an_older_one_is_still_explained():
+    """The merge says both segments are one clock setting, so the mark naming
+    the absorbed segment still names the owner: corrected, not held."""
+    from src.sync.clock_skew import Verdict
+
+    r, ev, mark = _refused_on_restart_after_a_long_gap(9)
+    assert len(r.ledger._segments) == 1, "precondition: the two segments merged"
+    d = r.ledger.decide(ev, prior_too_new=True, refused_under=mark)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - _DEV20_SKEW) < 1, d
+
+
+def test_absorbed_segment_starts_survive_a_restart():
+    """The absorbed starts are persisted: after another restart the same mark
+    still names the merged setting."""
+    from src.sync.clock_skew import Verdict
+
+    r, ev, mark = _refused_on_restart_after_a_long_gap(9)
+    r.ledger.observe()
+    r.mono[0] = 50.0
+    r.new_ledger(r.saved["p"])
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    d = r.ledger.decide(ev, prior_too_new=True, refused_under=mark)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - _DEV20_SKEW) < 1, d

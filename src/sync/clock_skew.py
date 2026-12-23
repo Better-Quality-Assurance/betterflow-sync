@@ -53,7 +53,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Callable, NamedTuple, Optional
@@ -312,6 +312,17 @@ class _Segment:
     #: could not be proved (a clock step, no such clock on this platform, or
     #: state saved before this was recorded): never read as "a sleep".
     closed_by_sleep: bool = False
+    #: Starts of later segments merged into this one (same measured offset,
+    #: so the same clock setting). A RefusalMark taken under one of them
+    #: still names this setting; see ``names``.
+    absorbed_starts: list = field(default_factory=list)
+
+    def names(self, mark: "RefusalMark") -> bool:
+        """THE "does this mark name this clock setting?" test: its own start
+        or the start of a segment merged into it."""
+        return mark.same_setting(self.start) or any(
+            mark.same_setting(s) for s in self.absorbed_starts
+        )
 
     def covers(self, start: float, end: float, now_wall: float) -> bool:
         if self.start - _EDGE_SLACK_SECONDS > start:
@@ -358,6 +369,7 @@ class _Segment:
             # Persisted so a segment trusted on its single reading (the
             # unusable-readings bound) is still trusted after a restart.
             "unusable": self.unusable,
+            "absorbed_starts": list(self.absorbed_starts),
         }
 
 
@@ -479,14 +491,22 @@ class ClockLedger:
                 closing = item.get("closing_step")
                 closing = None if closing is None else float(closing)
                 by_sleep = item.get("closed_by_sleep") is True
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError) as e:
+                logger.warning("Clock ledger: dropping unreadable persisted segment: %s", e)
                 continue
+            try:
+                absorbed = [float(x) for x in (item.get("absorbed_starts") or [])]
+            except (TypeError, ValueError) as e:
+                # Costs only the merge history: a mark naming an absorbed
+                # segment is then held, never misdated.
+                logger.warning("Clock ledger: unreadable absorbed_starts, ignoring: %s", e)
+                absorbed = []
             # Every persisted segment is closed: the process that owned it is
             # gone, so nothing more can be recorded under it by that process.
             segments.append(_Segment(
                 start, end, offset, confirmations, by_step,
                 unusable=unusable, by_split=by_split, closing_step=closing,
-                closed_by_sleep=by_sleep,
+                closed_by_sleep=by_sleep, absorbed_starts=absorbed,
             ))
         self._segments = segments
         self._trim_locked()
@@ -721,6 +741,7 @@ class ClockLedger:
         prev.by_split = False
         prev.after_step = cur.after_step and not prev.stable
         prev.confirmations += cur.confirmations
+        prev.absorbed_starts.extend([cur.start, *cur.absorbed_starts])
         self._segments.pop()
         self._open = prev
 
@@ -941,10 +962,12 @@ class ClockLedger:
           small, does not explain it).
 
         No mark (every pre-upgrade row, a row sent corrected, a clock change
-        during the send) or a merged-away segment: not explained, held."""
+        during the send): not explained, held. A mark naming a segment later
+        merged into ``owner`` names ``owner``: the merge already established
+        they are one clock setting with one offset."""
         if mark is None or owner.offset is None:
             return False
-        if not mark.same_setting(owner.start):
+        if not owner.names(mark):
             return False
         if start > mark.wall + _EDGE_SLACK_SECONDS:
             return False
