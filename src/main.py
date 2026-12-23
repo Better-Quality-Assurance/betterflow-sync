@@ -47,6 +47,7 @@ try:
     )
     from .sync.os_idle import get_system_idle_seconds
     from .sync.input_source import SILENT_NO_EVENT_S
+    from .sync.clock_skew import describe_offset, is_skewed_offset
     from .system_events import start_system_event_listener
     from .ui.permissions import (
         check_accessibility,
@@ -90,6 +91,7 @@ except ImportError:
     )
     from sync.os_idle import get_system_idle_seconds
     from sync.input_source import SILENT_NO_EVENT_S
+    from sync.clock_skew import describe_offset, is_skewed_offset
     from system_events import start_system_event_listener
     from ui.permissions import (
         check_accessibility,
@@ -514,6 +516,15 @@ class SyncCoordinator:
         self._input_tracking_ok: Optional[bool] = None  # None = not yet checked
         self._last_perm_warn_at: Optional[datetime] = None
 
+        # Wrong-computer-clock notice (#336). Same throttle shape as the
+        # permission warning: one notification when the clock is found wrong,
+        # a re-warn every _PERM_REWARN_INTERVAL while it stays wrong.
+        self._clock_warn_lock = threading.Lock()
+        # time.monotonic(), never the wall clock: the wall clock is the very
+        # thing being reported wrong, and setting it wrong the other way would
+        # make "time since the last warning" negative and silence the re-warn.
+        self._last_clock_warn_at: Optional[float] = None
+
         # Auth-warn throttle (Emilian, 2026-06-11): after his laptop restart
         # auto-login silently failed and the tray went to WAITING_AUTH without
         # any system notification — he could have worked a full day untracked.
@@ -926,6 +937,47 @@ class SyncCoordinator:
                 logger.info("macOS permissions granted — clearing warning")
         except Exception as e:
             logger.warning("Permissions check failed: %s", e)
+
+    def on_clock_skew(self, offset_seconds: float) -> None:
+        """Tell the person their computer clock is wrong (#336).
+
+        Called by the sync engine after every server-time measurement, on the
+        heartbeat's thread. A clock is_skewed_offset() calls wrong makes
+        the server refuse or misdate tracked time, so it is shown at the top of
+        the tray menu and as a notification; the tray row clears itself once a
+        later measurement finds the clock right again.
+        """
+        skewed = is_skewed_offset(offset_seconds)
+        shown = int(round(offset_seconds)) if skewed else None
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            with tray.model.lock:
+                changed = tray.model.clock_skew_seconds != shown
+                tray.model.clock_skew_seconds = shown
+            if changed:
+                tray._update_menu()
+        now = time.monotonic()
+        with self._clock_warn_lock:
+            if not skewed:
+                self._last_clock_warn_at = None
+                return
+            if (
+                self._last_clock_warn_at is not None
+                and (now - self._last_clock_warn_at)
+                < self._PERM_REWARN_INTERVAL.total_seconds()
+            ):
+                return
+            self._last_clock_warn_at = now
+        logger.warning(
+            "Computer clock is %s — notifying the user", describe_offset(offset_seconds)
+        )
+        send_notification(
+            "Your computer's clock is wrong",
+            f"It is {describe_offset(offset_seconds)} of the real time. BetterFlow "
+            "corrects your hours where it can, but some may be lost until it is "
+            "fixed. Turn on \"Set date and time automatically\" in your system "
+            "settings.",
+        )
 
     def _maybe_warn_input_tracking(self, has_input: bool) -> None:
         """Notify the user when keystroke/click capture is disabled.
@@ -1796,6 +1848,15 @@ class SyncCoordinator:
 
     def _do_sync(self) -> None:
         """Perform a sync cycle."""
+        # Measure first (#336), outside the sync lock like every heartbeat.
+        try:
+            clock_auth_err = self.sync_engine.clock_check_if_due()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Clock check failed: %s", e)
+            clock_auth_err = None
+        if isinstance(clock_auth_err, BetterFlowAuthError):
+            self._handle_auth_error(clock_auth_err, source="heartbeat")
+            return
         my_lock = self._acquire_sync_slot()
         if my_lock is None:
             logger.debug("Sync already in progress, skipping")
@@ -2393,6 +2454,16 @@ class SyncCoordinator:
         # was invisible. Reported unconditionally (even 0) as an explicit health
         # signal. Best-effort: a queue that can't answer must never block the
         # heartbeat.
+        # The computer clock's measured offset from the server (#336). A wrong
+        # clock makes every event refused or misdated while everything else
+        # here reads healthy. Omitted until measured: an unknown offset is not
+        # a correct clock.
+        try:
+            skew = self.sync_engine.clock_skew_seconds()
+            if isinstance(skew, (int, float)) and not isinstance(skew, bool):
+                telemetry["clock_skew_seconds"] = int(round(skew))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("clock-skew telemetry unavailable: %s", e)
         try:
             telemetry["dead_letter_count"] = self.queue.dead_letter_count()
         except Exception as e:  # noqa: BLE001
@@ -2786,6 +2857,8 @@ class BetterFlowApp:
         # Let a server-advertised minimum version (heartbeat) push an update:
         # the sync engine sees the floor, the handler stages + applies on idle.
         self.sync_engine.on_update_required = self.update_handler.trigger_remote_update
+        # A wrong computer clock is shown to the person (#336).
+        self.sync_engine.on_clock_skew = self.coordinator.on_clock_skew
         self.sys_events = SystemEventHandler(
             sync_engine=self.sync_engine,
             tray=self.tray,

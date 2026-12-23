@@ -199,6 +199,42 @@ not the person using it:
   blank string, because `HEARTBEAT_HEALTH_KEYS` filters by key membership and
   would otherwise put `""` on the wire.
 
+- `clock_skew_seconds` (`src/sync/clock_skew.py`, measured in
+  `SyncEngine._send_heartbeat` from the heartbeat's own `server_time`) — how far
+  this computer's clock is from the server's, `server - local` in whole seconds
+  (negative = the computer is AHEAD). A property of the machine's clock
+  setting, never of the person. **Why it is sent:** a clock more than 5 minutes
+  off makes the server refuse (`too_new`/`too_old`) or misdate every event while
+  every other health field reads healthy (#336, device 20 lost an hour this
+  way). Omitted until the process has measured it. The same measurement drives
+  the tray row "Computer clock is … — fix date & time", a notification, and the
+  timestamp correction described below.
+
+#### Wrong computer clock (#336)
+
+Every event is dated by the computer's clock, so `SyncEngine._egress_send` (the
+one send path) asks `ClockLedger.decide` about each one: **PASS** (sent as
+recorded — the normal case, a clock within 5 minutes), **CORRECT** (sent with
+`timestamp + measured offset`, on a copy; queued rows keep the recorded time),
+**DEFER** (its clock period is not confirmed yet: stays queued until the next
+heartbeat), or **HOLD** (true time cannot be established: moved to
+`dead_letter_events` as terminal with a reason, never replayed). The ledger
+splits time into segments, one per clock setting, found by comparing the wall
+clock with `time.monotonic()`; it is persisted in `queue_meta` so a restart can
+still correct what the previous run recorded. The dead-letter replay asks the
+same question, so a row the server refused as `too_new` is never replayed onto
+the day its wrong timestamp names. A clock set back also moves the
+ActivityWatch checkpoints back with it, or nothing new would be read until the
+clock caught up. Each clock setting is read once before anything is sent under
+it (a heartbeat the app sends before the cycle, outside the sync lock, once
+per clock setting: `SyncEngine.clock_check_if_due`), and every wait is
+bounded: after `UNUSABLE_READINGS_LIMIT` heartbeats with no usable reading the
+agent trusts a single reading, or with none falls back to sending as recorded.
+A FAILED heartbeat does not count (it says nothing about the clock); while it
+keeps failing, the queue's retention eviction (`evict_unstorable`,
+`EVENT_RETENTION_DAYS`, now defined once in `clock_skew.py`) moves a still-waiting
+row to the dead-letter table, counted.
+
 The serial is shown back to the user in the tray under **Diagnostics > Device
 serial**, next to the Privacy Policy link, and clicking it copies the value.
 Displaying the literal string we hold is the disclosure that actually carries

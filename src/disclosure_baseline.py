@@ -681,6 +681,12 @@ HEARTBEAT_HEALTH_KEYS: tuple[str, ...] = (
     # working-hours policy right now). Describes the sensor, never the person;
     # derived from a local event timestamp that is never sent.
     "input_capture_state",
+    # How far this computer's clock is from the server's, in whole seconds.
+    # A property of the machine's clock setting, not of the person or of any
+    # activity: it says whether timestamps from this device can be trusted.
+    # Sent so admins see a device whose wrong clock is losing or misdating
+    # tracked time (#336), which nothing on the wire showed before.
+    "clock_skew_seconds",
 )
 
 #: The machine's hostname is read once and embedded in every `bucket_id`, so

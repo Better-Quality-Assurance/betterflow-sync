@@ -48,11 +48,24 @@ try:
     from .foreground_activity import ForegroundActivityDetector, create_detector
     from .mic_activity import MicActivityDetector, create_mic_detector
     from .os_idle import get_system_idle_seconds
+    from .clock_skew import (
+        SKEW_TOLERANCE_SECONDS,
+        ClockDecision,
+        ClockLedger,
+        Verdict,
+        corrected_copy,
+        describe_offset,
+        format_refusal_mark,
+        is_skewed_offset,
+        parse_refusal_mark,
+        was_rejected_too_new,
+    )
     from .queue import (
         EVENT_RETENTION_DAYS,
         MAX_EVENT_DURATION_SECONDS,
         _MAX_LAST_ERROR_CHARS,
         is_event_storable,
+        storable_after_clock_correction,
         normalized_project_id,
     )
 except ImportError:
@@ -74,11 +87,24 @@ except ImportError:
     from sync.foreground_activity import ForegroundActivityDetector, create_detector
     from sync.mic_activity import MicActivityDetector, create_mic_detector
     from sync.os_idle import get_system_idle_seconds
+    from sync.clock_skew import (
+        SKEW_TOLERANCE_SECONDS,
+        ClockDecision,
+        ClockLedger,
+        Verdict,
+        corrected_copy,
+        describe_offset,
+        format_refusal_mark,
+        is_skewed_offset,
+        parse_refusal_mark,
+        was_rejected_too_new,
+    )
     from sync.queue import (
         EVENT_RETENTION_DAYS,
         MAX_EVENT_DURATION_SECONDS,
         _MAX_LAST_ERROR_CHARS,
         is_event_storable,
+        storable_after_clock_correction,
         normalized_project_id,
     )
 
@@ -286,6 +312,40 @@ def server_status_summary(reasons) -> str:
 #: both branches below so a reason-less rejection reads the same regardless
 #: of which one produced it — see `_process_queue`.
 _REASON_NONE_GIVEN = "server returned failed without a reason"
+
+#: Not a send failure: the agent kept the events off the wire until its
+#: clock check can date them (#336, SyncEngine._egress_send).
+_REASON_CLOCK_CHECK = "held for the computer-clock check (not sent)"
+
+
+def _split_too_new_rows(row_ids, events, failed_ids, errors, reason):
+    """Pair the failed rows with the reason each may carry. The clock check
+    reads ``too_new`` in a row's stored reason as THAT row's own rejection
+    (#336), so a batch summary naming it must not reach a row the server
+    refused for something else. Returns ``[(row_ids, reason), ...]``."""
+    named = {}
+    for item in errors or ():
+        if isinstance(item, dict) and item.get("event") is not None:
+            named.setdefault(item.get("event"), []).append(item)
+    too_new_rows, other_rows = [], []
+    for rid, ev in zip(row_ids, events):
+        if rid not in failed_ids:
+            continue
+        own = named.get(ev.get("id") if isinstance(ev, dict) else None, [])
+        if any(was_rejected_too_new(summarize_per_event_errors([i])) for i in own):
+            too_new_rows.append(rid)
+        else:
+            other_rows.append(rid)
+    if not too_new_rows or not was_rejected_too_new(reason):
+        return [([r for r in row_ids if r in failed_ids], reason)]
+    others_reason = summarize_per_event_errors([
+        i for i in (errors or ())
+        if not was_rejected_too_new(summarize_per_event_errors([i]))
+    ]) or _REASON_NONE_GIVEN
+    out = [(too_new_rows, reason)]
+    if other_rows:
+        out.append((other_rows, others_reason))
+    return out
 
 
 def summarize_per_event_errors(errors) -> Optional[str]:
@@ -711,6 +771,10 @@ class SyncEngine:
         # reaches the fleet in minutes instead of waiting for the 6h periodic
         # check. None / errors tolerated — never let it break the heartbeat.
         self.on_update_required: Optional[Callable[[str], None]] = None
+        # Called after every server-time measurement with the measured offset
+        # (seconds, server - local; negative = this computer is AHEAD). The
+        # app uses it to tell the person their clock is wrong (#336).
+        self.on_clock_skew: Optional[Callable[[float], None]] = None
         # Optional in-process AFK source (set by the SyncCoordinator). When
         # present, enabled by config, and the OS idle clock is readable, the
         # agent uploads its own AFK stream and ignores the external bf-idle-tracker
@@ -804,6 +868,10 @@ class SyncEngine:
 
         # Clock skew: track server-vs-local time offset (seconds, positive = server ahead)
         self._server_time_offset: Optional[float] = None
+        # The measured offsets of this computer's clock, per clock setting,
+        # persisted so a restart can still correct what it recorded (#336).
+        # Every event is checked against it at the egress chokepoint.
+        self._clock = self._load_clock_ledger()
         self._hostname = socket.gethostname()
 
         # One-time upgrade migration: legacy status spans (idle/break/private/
@@ -1370,18 +1438,107 @@ class SyncEngine:
             dropped += 1
         return kept, dropped
 
-    def _egress_send(self, events: list) -> SyncResult:
-        """THE send path. See the block comment above."""
+    def _egress_send(
+        self,
+        events: list,
+        *,
+        decided: Optional[dict] = None,
+        queue_excluded: bool = False,
+    ) -> SyncResult:
+        """THE send path. See the block comment above.
+
+        Also THE clock check (#336): every event's timestamp is checked
+        against the measured computer clock. A correctable one goes on the
+        wire corrected (a copy — the caller's dict keeps the recorded time);
+        one that must wait (DEFER) or can never be dated (HOLD) is not sent
+        and is either queued here (``queue_excluded``) or reported as not
+        sent, with error _REASON_CLOCK_CHECK when nothing went out. The queue
+        drain never meets a held-back row: it decides first and passes
+        ``decided`` (_process_queue).
+
+        ``decided`` maps ``id(event)`` to the ClockDecision the caller already
+        made for that dict (the drain decides first, to hold or defer rows
+        durably). Using it rather than deciding again means a heartbeat
+        landing in between cannot change a row's verdict after the caller
+        acted on it.
+
+        ``queue_excluded``: the caller is sending LIVE events (not queue rows)
+        and wants the clock-excluded ones queued here when the rest went
+        through, so the result reads as the success it is rather than a
+        failed send. Off for the drain (its rows are already queued) and for
+        callers with their own policy for unsent events."""
         snap = self._egress_snapshot()
-        events, dropped = self._clip_to_owner(events, snap.owner_since)
+        # Clip one event at a time so each kept copy stays paired with the
+        # ORIGINAL it came from: the clock verdict belongs to the original (the
+        # caller's ``decided`` is keyed by it, with what the caller knows about
+        # the row), and a clipped copy is a new dict.
+        pairs: list = []
+        dropped = 0
+        for original in events:
+            kept, lost = self._clip_to_owner([original], snap.owner_since)
+            dropped += lost
+            pairs.extend((original, ev) for ev in kept)
         if dropped:
             logger.warning(
                 "Dropped %d event(s) recorded before the current account took "
                 "over this machine — not sent", dropped,
             )
+        events = [ev for _, ev in pairs]
         if not events:
             return SyncResult(success=True, events_synced=0)
-        return self.bf.send_events(events, expected_generation=snap.generation)
+        wire: list = []
+        excluded = 0
+        corrected = 0
+        held_back: list = []
+        for original, ev in pairs:
+            decision = (decided or {}).get(id(original)) or self._clock.decide(original)
+            if not decision.verdict.sends:
+                held_back.append(ev)
+                excluded += 1
+            elif decision.verdict is Verdict.CORRECT:
+                wire.append(corrected_copy(ev, decision.offset))
+                corrected += 1
+            else:
+                wire.append(ev)
+        if corrected:
+            logger.info(
+                "Corrected %d event timestamp(s) for this computer's clock (%s)",
+                corrected, describe_offset(self._clock.latest_offset or 0.0),
+            )
+        if excluded:
+            logger.warning(
+                "Not sending %d event(s) whose time is not yet established "
+                "against the server clock — queued for the clock check", excluded,
+            )
+            if not wire:
+                if queue_excluded:
+                    queued = self._egress_enqueue(held_back)
+                    return SyncResult(success=True, events_synced=0, events_queued=queued)
+                # Nothing on the wire. Transient: the caller holds/queues the batch.
+                return SyncResult(
+                    success=False, events_queued=len(events), transient=True,
+                    error=_REASON_CLOCK_CHECK,
+                )
+        # The ONE send_events call (structure guard in
+        # tests/test_queue_account_isolation.py).
+        result = self.bf.send_events(wire, expected_generation=snap.generation)
+        if not excluded or not result.success:
+            return result
+        if queue_excluded:
+            result.events_queued += self._egress_enqueue(held_back)
+            return result
+        # The wire batch went through but the excluded events did not: report
+        # exactly the sent ones as accepted so the caller re-queues the rest.
+        accepted = result.accepted_ids or [
+            e.get("id") for e in wire if isinstance(e, dict) and e.get("id") is not None
+        ]
+        return SyncResult(
+            success=False,
+            events_synced=result.events_synced,
+            events_queued=excluded,
+            accepted_ids=list(accepted),
+            errors=list(result.errors),
+        )
 
     def _egress_enqueue(self, events: list) -> int:
         """THE enqueue path. See the block comment above."""
@@ -1607,7 +1764,134 @@ class SyncEngine:
         everything this cycle fetches is sent or queued as the account that
         was signed in when it started, or not at all."""
         with self._egress_cycle():
-            return self._sync_cycle()
+            self._observe_clock()
+            stats = self._sync_cycle()
+        # Until the current clock setting is confirmed against the server,
+        # heartbeat every cycle: events of an unconfirmed period are held in
+        # the queue (DEFER) and wait on exactly this measurement.
+        if self._clock.wants_measurement():
+            stats._should_heartbeat = True
+        return stats
+
+    # ---- Computer clock (#336) --------------------------------------------
+
+    _CLOCK_LEDGER_META_KEY = "clock_ledger"
+
+    def _load_clock_ledger(self) -> ClockLedger:
+        persisted = None
+        try:
+            persisted = self.queue.get_meta(self._CLOCK_LEDGER_META_KEY)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Clock ledger: could not read persisted state: %s", e)
+
+        def store(payload: str) -> None:
+            self.queue.set_meta(self._CLOCK_LEDGER_META_KEY, payload)
+
+        return ClockLedger(
+            persisted=persisted,
+            store=store if callable(getattr(self.queue, "set_meta", None)) else None,
+        )
+
+    def clock_skew_seconds(self) -> Optional[float]:
+        """The latest measured offset (server - local), or None before the
+        first measurement this process."""
+        return self._clock.latest_offset
+
+    def _observe_clock(self) -> None:
+        """Note the wall clock once per cycle, and make sure no ActivityWatch
+        checkpoint sits in the future of it.
+
+        A clock set BACK leaves checkpoints written under the old setting in
+        the future of the new one, so the fetch window (checkpoint .. now) is
+        empty and nothing new is read until the clock catches up: 8 days for
+        device 20. This is checked every cycle against the checkpoints
+        themselves, not only when this process saw the step: the step may
+        have been seen by a heartbeat first, or happened while the agent was
+        not running. Each future checkpoint moves to the true time it stood
+        for: back by the step this run saw, else by the offset the ledger
+        confirmed for it, else (nothing known) to now, which can skip at most
+        what was recorded between the clock change and this cycle.
+        (A clock set forward needs nothing: the empty-window walk in
+        _fetch_bucket_events crosses the gap, and the in-process sources
+        re-seed on a backward step themselves.)"""
+        try:
+            step = self._clock.observe()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Clock observation failed: %s", e)
+            step = None
+        now = datetime.now(timezone.utc)
+        limit = now + timedelta(seconds=SKEW_TOLERANCE_SECONDS)
+        try:
+            moved = []
+            for bucket_id, cp in self.queue.get_all_checkpoints().items():
+                if cp.tzinfo is None:
+                    cp = cp.replace(tzinfo=timezone.utc)
+                if step is not None and step < 0:
+                    # A step this run saw: ANY checkpoint ahead of the new
+                    # clock moves back by it, however small the step (a 250 s
+                    # set-back would otherwise skip 250 s of activity).
+                    if cp <= now:
+                        continue
+                    target, how = cp + timedelta(seconds=step), "by the clock change"
+                else:
+                    if cp <= limit:
+                        continue
+                    offset = self._clock.offset_at(cp.timestamp())
+                    if offset is not None:
+                        target, how = cp + timedelta(seconds=offset), "by the measured offset"
+                    else:
+                        target, how = now, "to now (offset unknown)"
+                self.queue.set_checkpoint(bucket_id, min(target, now))
+                moved.append(how)
+            if moved:
+                logger.warning(
+                    "Moved %d ActivityWatch checkpoint(s) out of the future of "
+                    "the computer clock (%s) so new activity is read",
+                    len(moved), ", ".join(sorted(set(moved))),
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Could not move checkpoints after a clock change: %s", e)
+
+    def _clock_decision_for_row(self, ev, last_error) -> ClockDecision:
+        """THE clock question for a STORED row (queued or dead-lettered): its
+        own stored rejection says whether the server already found it dated
+        in the future. Used by the queue drain and, as ``clock_guard``, by
+        OfflineQueue.requeue_storable_dead_letter, so both read it alike."""
+        return self._clock.decide(
+            ev, prior_too_new=was_rejected_too_new(last_error),
+            refused_under=parse_refusal_mark(last_error),
+        )
+
+    def _record_row_rejections(
+        self, event_ids, events, failed_ids, errors, reason, decided, mark,
+    ) -> None:
+        """THE write of a rejected queue batch's reasons (both drain branches).
+
+        A row refused as ``too_new`` that went out AS RECORDED (verdict PASS)
+        also gets the clock setting the refusal happened under (``mark``,
+        clock_skew.RefusalMark), so the clock check can later tell a refusal
+        its owning setting explains (corrected) from one under an earlier
+        setting (held). A row sent corrected, or with no mark (the clock
+        changed during the send), gets none: held, never guessed."""
+        by_row = dict(zip(event_ids, events))
+        for ids, row_reason in _split_too_new_rows(
+            event_ids, events, failed_ids, errors, reason
+        ):
+            if mark is None or not was_rejected_too_new(row_reason):
+                self.queue.increment_retry(ids, row_reason)
+                continue
+            as_recorded = [
+                i for i in ids
+                if getattr((decided or {}).get(id(by_row.get(i))), "verdict", None)
+                is Verdict.PASS
+            ]
+            rest = [i for i in ids if i not in as_recorded]
+            if as_recorded:
+                self.queue.increment_retry(
+                    as_recorded, format_refusal_mark(mark) + row_reason
+                )
+            if rest:
+                self.queue.increment_retry(rest, row_reason)
 
     def _sync_cycle(self) -> SyncStats:
         """Perform a sync cycle.
@@ -3531,7 +3815,9 @@ class SyncEngine:
         # dropped on the first offline cycle. Inspect the result instead.
         try:
             self._note_delivery_attempt()
-            result = self._egress_send(events)
+            # A snapshot that may not be queued must not be queued for the
+            # clock check either; a queueable one is (#336).
+            result = self._egress_send(events, queue_excluded=queue_on_failure)
         except BetterFlowAuthError as e:
             # Auth errors are not retryable without re-login; queueing risks
             # sending under a different user's session after re-auth. Drop.
@@ -4339,10 +4625,19 @@ class SyncEngine:
         for i, batch in enumerate(batches):
             try:
                 self._note_delivery_attempt()
-                result = self._egress_send(batch)
+                result = self._egress_send(batch, queue_excluded=True)
                 if result.success:
                     stats.events_sent += result.events_synced
-                    self._clear_queue_backoff("live batch accepted")
+                    clock_queued = getattr(result, "events_queued", 0) or 0
+                    if clock_queued:
+                        # Held back for the clock check and queued by
+                        # _egress_send (#336); not a server answer.
+                        stats.events_queued += clock_queued
+                        stats.queued_bucket_ids.update(
+                            e.get("bucket_id", "") for e in batch
+                        )
+                    if result.events_synced or not clock_queued:
+                        self._clear_queue_backoff("live batch accepted")
                 else:
                     if result.accepted_ids:
                         # True partial success: re-queue only the events the
@@ -4613,7 +4908,8 @@ class SyncEngine:
         # They're MOVED to dead_letter (preserved) and reported at info (benign
         # flush), never as real loss.
         evicted = self.queue.evict_unstorable(
-            last_error="unstorable (no bucket / past retention) — evicted before batching"
+            last_error="unstorable (no bucket / past retention) — evicted before batching",
+            clock_guard=self._clock_decision_for_row,
         )
         if evicted.get("count", 0) > 0:
             self._report_dropped_events(evicted)
@@ -4624,7 +4920,9 @@ class SyncEngine:
         # rejection (out-of-range timestamp, server validation), i.e. real
         # activity we are about to lose. Report it instead of dropping silently
         # (the blindness that hid prior data loss for days).
-        drop_summary = self.queue.failed_event_summary(max_retries=5)
+        drop_summary = self.queue.failed_event_summary(
+            max_retries=5, clock_guard=self._clock_decision_for_row,
+        )
         if drop_summary.get("count", 0) > 0:
             self._report_dropped_events(drop_summary)
         # Moves (does NOT hard-delete) exhausted events to the dead-letter table
@@ -4657,7 +4955,9 @@ class SyncEngine:
         # that are genuinely unstorable or have aged past retention are left
         # behind). Resurrected rows fall into the same drain loop below.
         try:
-            self.queue.requeue_storable_dead_letter(account=egress.account)
+            self.queue.requeue_storable_dead_letter(
+                account=egress.account, clock_guard=self._clock_decision_for_row,
+            )
         except Exception as e:  # noqa: BLE001
             # WARNING, not debug. This is the only signal the replay ever emits
             # on failure, and debug is off in the shipped build — a replay that
@@ -4709,12 +5009,54 @@ class SyncEngine:
                 if not queued:
                     continue
 
+            # Clock check (#336), BEFORE the send, so the verdicts are durable:
+            # an event whose true time cannot be established is moved to the
+            # dead-letter table as terminal (never replayed), and one whose
+            # period is still being measured stays queued. Stopping the drain
+            # after a deferred row is what keeps it from being dequeued again
+            # and again in this cycle; the heartbeat measuring its period is
+            # already requested (sync()).
+            # The too_new flag is per ROW (its own stored rejection), exactly
+            # as the dead-letter replay reads it: never per event id, which
+            # two rows can share or both lack.
+            clock_held: dict[int, str] = {}
+            deferred = False
+            ready = []
+            decided: dict = {}
+            for q in queued:
+                decision = self._clock_decision_for_row(q.event_data, q.last_error)
+                if decision.verdict is Verdict.HOLD:
+                    clock_held[q.id] = decision.reason
+                elif decision.verdict.sends:
+                    ready.append(q)
+                    decided[id(q.event_data)] = decision
+                else:
+                    deferred = True
+            if clock_held:
+                self.queue.hold_queued(clock_held)
+            queued = ready
+            if not queued:
+                if deferred:
+                    break
+                continue
+
             events = [q.event_data for q in queued]
             event_ids = [q.id for q in queued]
 
             try:
                 self._note_delivery_attempt()
-                result = self._egress_send(events)
+                # Every row here has its sending verdict in ``decided`` (made
+                # once, per row, above), and _egress_send uses it, so nothing
+                # in this batch is held back for the clock: the result is the
+                # server's answer about every row.
+                # The clock setting this batch is sent under, kept only if it
+                # is still the same one after the answer (a step or a merge
+                # during the send makes the refusal's setting unknown).
+                mark = self._clock.refusal_mark()
+                result = self._egress_send(events, decided=decided)
+                after = self._clock.refusal_mark()
+                if mark is None or after is None or not mark.same_setting(after.segment_start):
+                    mark = None
                 if result.success:
                     self.queue.remove(event_ids)
                     stats.events_sent += result.events_synced
@@ -4739,7 +5081,10 @@ class SyncEngine:
                     accepted_set = set(result.accepted_ids)
                     succeeded_ids = [eid for eid, ev in zip(event_ids, events)
                                      if ev.get("id") in accepted_set]
-                    failed_ids = [eid for eid in event_ids if eid not in succeeded_ids]
+                    failed_ids = [
+                        eid for eid, ev in zip(event_ids, events)
+                        if eid not in succeeded_ids
+                    ]
                     if succeeded_ids:
                         self.queue.remove(succeeded_ids)
                         stats.events_sent += len(succeeded_ids)
@@ -4789,7 +5134,10 @@ class SyncEngine:
                             len(failed_ids), len(event_ids),
                             _truncate_reason_for_log(reason),
                         )
-                        self.queue.increment_retry(failed_ids, reason)
+                        self._record_row_rejections(
+                            event_ids, events, failed_ids, result.errors,
+                            reason, decided, mark,
+                        )
                     processed += len(succeeded_ids)
                 else:
                     # Whole-batch failure with no per-event verdict. Only count
@@ -4838,7 +5186,10 @@ class SyncEngine:
                             len(event_ids), source,
                             _truncate_reason_for_log(reason),
                         )
-                        self.queue.increment_retry(event_ids, reason)
+                        self._record_row_rejections(
+                            event_ids, events, set(event_ids), result.errors,
+                            reason, decided, mark,
+                        )
                     elif (
                         self._queue_consecutive_failures >= self._STUCK_HEAD_CEILING
                         and not self._batch_has_storable_activity(events)
@@ -4888,6 +5239,10 @@ class SyncEngine:
                 logger.warning("Unexpected BetterFlowClientError escaped send_events: %s", e)
                 self._apply_queue_backoff()
                 break
+            if deferred:
+                # Rows deferred above are still at the head of the queue; the
+                # next dequeue would hand them straight back. Resume next cycle.
+                break
 
     def _batch_has_storable_activity(
         self, events: list, *, now: Optional[datetime] = None
@@ -4904,7 +5259,16 @@ class SyncEngine:
         # ONE definition of the window, imported — not a local literal that
         # silently drifts from the queue's eviction/replay pair.
         cutoff = now - timedelta(days=EVENT_RETENTION_DAYS)
-        return any(is_event_storable(ev, stale_cutoff=cutoff) for ev in events)
+        # Judged at the time each event will be SENT at (#336): a row the
+        # clock ledger will correct is live activity, not shed poison. The
+        # same decision the send path makes, via the shared helper.
+        return any(
+            storable_after_clock_correction(
+                ev, None, stale_cutoff=cutoff,
+                clock_guard=self._clock_decision_for_row,
+            )[0]
+            for ev in events
+        )
 
     def _apply_queue_backoff(self) -> None:
         """Apply exponential backoff for queue processing failures."""
@@ -4945,6 +5309,30 @@ class SyncEngine:
         if stats and stats._should_heartbeat:
             return self._send_heartbeat()
         return None
+
+    def clock_check_if_due(self) -> Optional["BetterFlowAuthError"]:
+        """Measure first (#336): read a clock setting against the server once
+        BEFORE the first sync cycle that would send anything under it, so a
+        clock that went wrong while the agent was not running is caught before
+        its backlog goes out. Called by the app BEFORE taking the sync lock,
+        like every heartbeat (a heartbeat can pause, deregister, refetch
+        config or upload logs, none of which may happen inside a cycle).
+        Returns the auth error like send_heartbeat_if_due."""
+        try:
+            self._clock.observe(consume_step=False)
+            due = self._clock.wants_first_reading()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Clock check unavailable: %s", e)
+            return None
+        if not due:
+            return None
+        try:
+            return self._send_heartbeat()
+        except Exception as e:  # noqa: BLE001
+            # A failed clock check costs this cycle its reading (events are
+            # judged as before #336); it must never cost the cycle.
+            logger.warning("Clock-check heartbeat failed: %s", e)
+            return None
 
     def send_heartbeat_now(self) -> Optional["BetterFlowAuthError"]:
         """Send a heartbeat immediately, bypassing the sync-cycle counter.
@@ -5012,7 +5400,11 @@ class SyncEngine:
                 except Exception as e:  # noqa: BLE001
                     # Telemetry is best-effort; never let it block the heartbeat.
                     logger.debug("health_provider failed: %s", e)
+            heartbeat_sent_at = time.time()  # brackets the server_time reading
             response = self.bf.heartbeat(health=health)
+            # Taken here, before the server commands and version checks
+            # below run, so their work never counts as round-trip time.
+            heartbeat_answered_at = time.time()
 
             # The server wraps the heartbeat payload in an envelope: the real
             # fields live under response["data"], NOT at the top level — the same
@@ -5069,15 +5461,28 @@ class SyncEngine:
                     )
                     if server_time.tzinfo is None:
                         server_time = server_time.replace(tzinfo=timezone.utc)
-                    local_time = datetime.now(timezone.utc)
-                    self._server_time_offset = (server_time - local_time).total_seconds()
-                    if abs(self._server_time_offset) > 300:
+                    self._server_time_offset = self._clock.record_measurement(
+                        server_time.timestamp(),
+                        request_started=heartbeat_sent_at,
+                        response_received=heartbeat_answered_at,
+                    )
+                    if self.on_clock_skew is not None:
+                        try:
+                            self.on_clock_skew(self._server_time_offset)
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning("on_clock_skew failed: %s", e)
+                    if is_skewed_offset(self._server_time_offset):
                         logger.warning(
                             f"Clock skew detected: server time differs by "
                             f"{self._server_time_offset:.0f}s — timestamps may be inaccurate"
                         )
-                except (ValueError, TypeError) as e:
+                except (ValueError, TypeError, AttributeError) as e:
                     logger.debug("server_time parse failed: %s", e)
+                    self._clock.note_unusable_reading()
+            else:
+                # A heartbeat that answered but offered no clock reading:
+                # counted, so waiting on one is bounded (#336).
+                self._clock.note_unusable_reading()
 
             # Re-fetch config if server says it changed
             if payload.get("config_updated"):

@@ -209,6 +209,11 @@ class TrayModel:
         # shows a warning.
         self.accessibility_ok: bool = True
 
+        # The computer clock's measured offset from the server, in seconds
+        # (server - local), ONLY while it is wrong by more than 5 minutes;
+        # None when it is right or not yet measured (#336).
+        self.clock_skew_seconds: Optional[int] = None
+
 
 # On Linux, pystray binds its backend at import time. Choose it explicitly:
 # AppIndicator (gives a proper status-menu) when the GTK/AppIndicator GObject
@@ -401,6 +406,16 @@ def capture_permissions_row(
                 "— toggle it off, then on")
     return ("Capture permissions: Input Monitoring blocked, no keystroke counts "
             "— toggle it off, then on")
+
+
+def clock_skew_menu_label(offset_seconds: int) -> str:
+    """Tray row for a wrong computer clock. ``offset_seconds`` is server -
+    local, so negative means the computer is ahead."""
+    try:
+        from ..sync.clock_skew import describe_offset
+    except ImportError:
+        from sync.clock_skew import describe_offset  # type: ignore[no-redef]
+    return f"⚠️  Computer clock is {describe_offset(offset_seconds)} — fix date & time"
 
 
 def serial_menu_row() -> tuple:
@@ -862,6 +877,7 @@ class TrayIcon:
                 "needs_permissions": self.model.needs_permissions,
                 "input_monitoring_ok": self.model.input_monitoring_ok,
                 "accessibility_ok": self.model.accessibility_ok,
+                "clock_skew_seconds": self.model.clock_skew_seconds,
             }
 
     def _create_menu(self) -> pystray.Menu:
@@ -881,6 +897,16 @@ class TrayIcon:
             items.append(Item(
                 "⚠️  Input tracking off — Fix Permissions",
                 self._handle_fix_permissions,
+            ))
+            items.append(Item("─" * 20, None, enabled=False))
+
+        # ── Wrong computer clock (#336) ─────────────────────
+        # Top of the menu for the same reason as the permission warning: the
+        # server refuses or misdates every event while it lasts.
+        if s.get("clock_skew_seconds") is not None:
+            items.append(Item(
+                clock_skew_menu_label(s["clock_skew_seconds"]),
+                self._handle_fix_clock,
             ))
             items.append(Item("─" * 20, None, enabled=False))
 
@@ -1285,6 +1311,25 @@ class TrayIcon:
             open_input_monitoring_settings()
         except Exception as e:
             logger.warning("Failed to open Input Monitoring settings: %s", e)
+
+    def _handle_fix_clock(self, icon, item) -> None:
+        """Open the system's date & time settings (best effort)."""
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(
+                    ["open", "x-apple.systempreferences:com.apple.Date-Time-Settings.extension"]
+                )
+            elif sys.platform == "win32":
+                os.startfile("ms-settings:dateandtime")  # type: ignore[attr-defined]
+            else:
+                # Linux desktops have no one settings page to open; the row
+                # still tells the person what to fix.
+                logger.info(
+                    "No date & time settings page to open on %s; the person "
+                    "fixes the clock in their desktop's settings", sys.platform,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Failed to open date & time settings: %s", e)
 
     def _handle_login(self, icon, item) -> None:
         """Handle login menu click."""

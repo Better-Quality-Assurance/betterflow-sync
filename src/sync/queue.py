@@ -9,18 +9,39 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 try:
     from ..config import Config, MAX_QUEUE_SIZE
+    from .clock_skew import (
+        EVENT_RETENTION_DAYS,
+        ClockDecision,
+        Verdict,
+        compose_too_new_reason,
+        corrected_copy,
+        parse_event_timestamp,
+        split_refusal_mark,
+        was_rejected_too_new,
+    )
 except ImportError:
     from config import Config, MAX_QUEUE_SIZE
+    from sync.clock_skew import (
+        EVENT_RETENTION_DAYS,
+        ClockDecision,
+        Verdict,
+        compose_too_new_reason,
+        corrected_copy,
+        parse_event_timestamp,
+        split_refusal_mark,
+        was_rejected_too_new,
+    )
 
 __all__ = [
     "OfflineQueue",
     "QueuedEvent",
     "is_event_storable",
     "is_permanently_unstorable",
+    "storable_after_clock_correction",
     "normalized_project_id",
     "MAX_EVENT_DURATION_SECONDS",
     "EVENT_RETENTION_DAYS",
@@ -48,7 +69,9 @@ _MAX_LAST_ERROR_CHARS = 500
 # not merely wrong: widen one and eviction drops a row the replay resurrects
 # every cooldown, with `dropped_at` restamped on each pass so the cooldown never
 # terminates it. Same reasoning that gave MAX_EVENT_DURATION_SECONDS its name.
-EVENT_RETENTION_DAYS = 7
+# EVENT_RETENTION_DAYS itself is defined in clock_skew.py (imported above):
+# the clock check derives its own windows from it, and clock_skew cannot
+# import queue (queue imports it).
 
 
 #: Default for enqueue/dequeue's ``account``: "whatever account is bound".
@@ -74,15 +97,7 @@ def _parse_timestamp(ts: object) -> Optional[datetime]:
     way. Any caller acting IRREVERSIBLY on age needs to tell those apart, so it
     asks this and requires a non-None answer first.
     """
-    if not ts or not isinstance(ts, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    return parse_event_timestamp(ts)
 
 
 def _timestamp_within(ts: Optional[str], cutoff: datetime) -> bool:
@@ -181,6 +196,84 @@ def is_event_storable(ev: object, *, stale_cutoff: datetime) -> bool:
     return True
 
 
+class ClockJudgement(NamedTuple):
+    """What ``storable_after_clock_correction`` found for one row."""
+
+    #: The server would accept the row at the time it will be sent.
+    storable: bool
+    #: The row as it will be sent (the corrected copy under CORRECT).
+    judged: object
+    #: False when the clock ledger could not place the row YET (DEFER: the
+    #: current clock setting is still being measured). Its age is then judged
+    #: as recorded, which is fine for a REVERSIBLE step (eviction moves the
+    #: row to the dead-letter table, where the replay finds it again) and
+    #: wrong for an IRREVERSIBLE one: the next heartbeat may well correct it.
+    #: Also False while the CURRENT clock setting is unconfirmed (the
+    #: decision's ``now_offset`` is None): "now" itself is then unknown.
+    settled: bool = True
+    #: The ledger's correction of "now" (``ClockDecision.now_offset``), to be
+    #: added to every OTHER local-clock age cutoff the caller takes for this
+    #: row, so all of them judge age against the same corrected time.
+    now_shift: timedelta = timedelta(0)
+    #: The guard's answer for this row, None without a guard. Callers that
+    #: also act on the verdict reuse it rather than asking again, so one row
+    #: gets one answer per pass.
+    decision: Optional[ClockDecision] = None
+
+
+def storable_after_clock_correction(
+    ev: object,
+    last_error: Optional[str],
+    *,
+    stale_cutoff: datetime,
+    clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]],
+) -> ClockJudgement:
+    """``is_event_storable`` judged at the time the row will be SENT at.
+
+    A row recorded under a wrong computer clock is delivered at its corrected
+    time (``ClockDecision.CORRECT``), so its age is the corrected age: a clock
+    that was 8 days behind makes a fresh row look 8 days old, and evicting it
+    on the recorded time loses it before the correction applies (#336). A
+    clock that was 8 days AHEAD makes a 7.5-day-old row look fresh, while
+    the send path corrects it to 7.5 days and the server refuses it.
+
+    ONE rule, not a second copy: the row is put to the same ``clock_guard``
+    (``SyncEngine._clock_decision_for_row``) the send path and the dead-letter
+    replay use. A CORRECT verdict moves the row's time; any other verdict, or
+    no guard, keeps the recorded time (a row the ledger cannot place is
+    judged exactly as before). With a guard, EVERY row is asked, a storable-
+    looking one too: one ledger lookup per row (in memory, under its lock),
+    because no as-recorded answer can stand in for the corrected one.
+
+    "Now" is the corrected time too (``ClockDecision.now_offset``): a clock
+    set 8 days AHEAD makes a 2-day-old row look 10 days old against the local
+    clock, while the send path, judging against real time, sends it. The
+    cutoff is shifted by the same correction decide() uses, so the two agree.
+
+    Returns a ``ClockJudgement``: ``(storable, judged, settled, now_shift,
+    decision)``;
+    ``judged`` is the corrected copy when a correction applied, else ``ev``
+    itself. ``settled`` is False on a DEFER verdict or an unconfirmed "now":
+    every caller that would act IRREVERSIBLY on an unstorable answer (the
+    replay's terminal mark) must skip the row instead.
+    """
+    if clock_guard is None or not isinstance(ev, dict):
+        return ClockJudgement(is_event_storable(ev, stale_cutoff=stale_cutoff), ev)
+    decision = clock_guard(ev, last_error)
+    # A guard answer without a "now" correction is no answer about now:
+    # unsettled (fail closed), never a terminal step on age.
+    now_offset = getattr(decision, "now_offset", None)
+    settled = decision.verdict is not Verdict.DEFER and now_offset is not None
+    now_shift = timedelta(seconds=now_offset or 0.0)
+    judged = ev
+    if decision.verdict is Verdict.CORRECT:
+        judged = corrected_copy(ev, decision.offset)
+    return ClockJudgement(
+        is_event_storable(judged, stale_cutoff=stale_cutoff + now_shift),
+        judged, settled, now_shift, decision,
+    )
+
+
 def normalized_project_id(value: object) -> Optional[int]:
     """Return a backend-safe project id, or None when the payload should omit it.
 
@@ -205,6 +298,10 @@ class QueuedEvent:
     event_data: dict
     created_at: datetime
     retry_count: int = 0
+    # The server's last rejection text for this row, when it gave one. Read by
+    # the clock guard (#336): a row the server refused as ``too_new`` was
+    # recorded under a clock that was ahead.
+    last_error: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: tuple) -> Optional["QueuedEvent"]:
@@ -220,7 +317,18 @@ class QueuedEvent:
             event_data=event_data,
             created_at=created_at,
             retry_count=row[3],
+            last_error=row[4] if len(row) > 4 else None,
         )
+
+
+def clock_held_reason(reason: str, previous: Optional[str]) -> str:
+    """THE ``last_error`` of a row held for a wrong computer clock (#336),
+    whether held from the live queue or at dead-letter replay, so one search
+    finds both."""
+    text = f"held, never replayed (clock): {reason}"
+    if previous:
+        text = f"{text}; previously: {previous}"
+    return text[:_MAX_LAST_ERROR_CHARS]
 
 
 class OfflineQueue:
@@ -550,6 +658,22 @@ class OfflineQueue:
         for upload (SyncEngine reads it)."""
         return self._owner_since
 
+    def get_meta(self, key: str) -> Optional[str]:
+        """One value from ``queue_meta``, or None."""
+        with self._cursor() as cursor:
+            cursor.execute("SELECT value FROM queue_meta WHERE key = ?", (key,))
+            row = cursor.fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Write one ``queue_meta`` value (upsert)."""
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO queue_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
     @contextmanager
     def state_lock(self) -> Iterator[None]:
         """Held by SyncEngine only while taking its egress snapshot (account,
@@ -808,7 +932,7 @@ class OfflineQueue:
                 return []
             cursor.execute(
                 """
-                SELECT id, event_data, created_at, retry_count
+                SELECT id, event_data, created_at, retry_count, last_error
                 FROM queued_events
                 WHERE retry_count < ? AND account IS ?
                 ORDER BY created_at ASC
@@ -888,9 +1012,19 @@ class OfflineQueue:
         if not event_ids:
             return
         if last_error is not None:
-            last_error = str(last_error)[:_MAX_LAST_ERROR_CHARS]
+            full = str(last_error)
+            last_error = full[:_MAX_LAST_ERROR_CHARS]
+            if was_rejected_too_new(full) and not was_rejected_too_new(last_error):
+                # The cap must never cut off the too_new marker (a long
+                # multi-reason summary can name it late): the clock check
+                # reads it (#336). Kept right after any clock-at-refusal mark.
+                last_error = compose_too_new_reason(
+                    *split_refusal_mark(full)
+                )[:_MAX_LAST_ERROR_CHARS]
 
-        with self._cursor() as cursor:
+        # IMMEDIATE: the sticky-marker branch below reads each row's reason
+        # and writes it back; nothing may change it in between.
+        with self._cursor(immediate=True) as cursor:
             placeholders = ",".join("?" * len(event_ids))
             if last_error is None:
                 cursor.execute(
@@ -901,7 +1035,9 @@ class OfflineQueue:
                     """,
                     event_ids,
                 )
-            else:
+            elif was_rejected_too_new(last_error):
+                # A new too_new refusal replaces the old reason whole, its
+                # clock-at-refusal mark included (or the lack of one).
                 cursor.execute(
                     f"""
                     UPDATE queued_events
@@ -910,6 +1046,29 @@ class OfflineQueue:
                     """,
                     [last_error, *event_ids],
                 )
+            else:
+                # A row the server once refused as dated in the future keeps
+                # that marker, AND the clock setting the refusal happened
+                # under (clock_skew.parse_refusal_mark), through later,
+                # different failures: the clock check reads both (#336), and
+                # losing the marker would send the event on its wrong date.
+                # Per row, because each row's mark is its own.
+                cursor.execute(
+                    f"SELECT id, last_error FROM queued_events WHERE id IN ({placeholders})",
+                    event_ids,
+                )
+                updates = []
+                for row_id, old in cursor.fetchall():
+                    new = last_error
+                    if was_rejected_too_new(old):
+                        mark, _ = split_refusal_mark(old)
+                        new = compose_too_new_reason(mark, last_error)[:_MAX_LAST_ERROR_CHARS]
+                    updates.append((new, row_id))
+                cursor.executemany(
+                    "UPDATE queued_events SET retry_count = retry_count + 1, "
+                    "last_error = ? WHERE id = ?",
+                    updates,
+                )
 
     def failed_event_summary(
         self,
@@ -917,6 +1076,7 @@ class OfflineQueue:
         *,
         now: Optional[datetime] = None,
         stale_after_days: int = EVENT_RETENTION_DAYS,
+        clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]] = None,
     ) -> dict:
         """Summarize events at/over the retry ceiling that remove_failed() is
         about to drop. Read-only — does NOT delete.
@@ -981,7 +1141,9 @@ class OfflineQueue:
                 timestamps.append(str(ts))
             # A drop is real loss only if the event was actually storable — same
             # classifier the eviction path uses, so the two never disagree.
-            if is_event_storable(ev, stale_cutoff=stale_cutoff):
+            if storable_after_clock_correction(
+                ev, row[1], stale_cutoff=stale_cutoff, clock_guard=clock_guard,
+            )[0]:
                 real_loss += 1
             else:
                 unstorable += 1
@@ -1066,43 +1228,13 @@ class OfflineQueue:
             if not rows:
                 return 0
 
-            dead_rows = []
-            for row in rows:
-                bucket_id = None
-                try:
-                    parsed = json.loads(row[1])
-                    if isinstance(parsed, dict):
-                        bucket_id = parsed.get("bucket_id")
-                except (json.JSONDecodeError, TypeError):
-                    # Keep the raw event_data regardless; only the queryable
-                    # bucket_id column is left NULL for an unparseable payload.
-                    bucket_id = None
-                # The server's own words win over the agent's generic string.
-                # "exceeded max retries (5); definitive rejection" describes what
-                # WE did, never why the server refused — and that distinction is
-                # the whole difference between a malformed event and a
-                # receiving-side change, which have opposite fixes.
-                reason = row[4] or last_error
-                dead_rows.append(
-                    (row[0], row[1], bucket_id, row[2], row[3], reason, now,
-                     row[5])
-                )
-
-            cursor.executemany(
-                """
-                INSERT INTO dead_letter_events
-                    (original_id, event_data, bucket_id, created_at,
-                     retry_count, last_error, dropped_at, account)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                dead_rows,
-            )
-
-            ids = [row[0] for row in rows]
-            placeholders = ",".join("?" * len(ids))
-            cursor.execute(
-                f"DELETE FROM queued_events WHERE id IN ({placeholders})",
-                ids,
+            # The server's own words win over the agent's generic string.
+            # "exceeded max retries (5); definitive rejection" describes what
+            # WE did, never why the server refused — and that distinction is
+            # the whole difference between a malformed event and a
+            # receiving-side change, which have opposite fixes.
+            self._move_rows_to_dead_letter(
+                cursor, rows, lambda row: row[4] or last_error, now, terminal=False
             )
             count = cursor.rowcount
             if count > 0:
@@ -1113,12 +1245,100 @@ class OfflineQueue:
                 )
             return count
 
+    @staticmethod
+    def _move_rows_to_dead_letter(
+        cursor, rows, reason_for: Callable, dropped_at: str, *, terminal: bool
+    ) -> None:
+        """THE move of queued rows into ``dead_letter_events``, inside the
+        caller's ``BEGIN IMMEDIATE`` transaction (the SELECT that chose
+        ``rows`` must be in the same one, so a row is moved exactly once).
+
+        ``rows`` are ``(id, event_data, created_at, retry_count, last_error,
+        account)``; ``reason_for(row)`` gives the stored ``last_error``. The
+        caller reads ``cursor.rowcount`` afterwards for the number moved.
+        """
+        dead_rows = []
+        for row in rows:
+            bucket_id = None
+            try:
+                parsed = json.loads(row[1])
+                if isinstance(parsed, dict):
+                    bucket_id = parsed.get("bucket_id")
+            except (json.JSONDecodeError, TypeError):
+                # Keep the raw event_data regardless; only the queryable
+                # bucket_id column is left NULL for an unparseable payload.
+                bucket_id = None
+            dead_rows.append((
+                row[0], row[1], bucket_id, row[2], row[3], reason_for(row),
+                dropped_at, row[5], 1 if terminal else 0,
+            ))
+        cursor.executemany(
+            """
+            INSERT INTO dead_letter_events
+                (original_id, event_data, bucket_id, created_at,
+                 retry_count, last_error, dropped_at, account, terminal)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            dead_rows,
+        )
+        ids = [row[0] for row in rows]
+        placeholders = ",".join("?" * len(ids))
+        cursor.execute(
+            f"DELETE FROM queued_events WHERE id IN ({placeholders})", ids
+        )
+
+    def hold_queued(
+        self, reasons: dict[int, str], *, now: Optional[datetime] = None
+    ) -> int:
+        """MOVE queued rows to ``dead_letter_events`` marked TERMINAL, each with
+        its reason, so they are kept but never replayed (#336).
+
+        For events whose true time cannot be established (recorded under a
+        wrong computer clock with no measured offset to correct them by).
+        Replaying one would credit the time to whatever day its wrong
+        timestamp names; holding it costs the time but keeps it visible in
+        ``dead_letter_count`` and inspectable in the table.
+
+        SELECT, INSERT and DELETE run in one ``BEGIN IMMEDIATE`` transaction,
+        like ``remove_failed``, so a row is moved exactly once.
+        """
+        if not reasons:
+            return 0
+        now_iso = (now or datetime.now(timezone.utc)).isoformat()
+        ids = list(reasons)
+        with self._cursor(immediate=True) as cursor:
+            placeholders = ",".join("?" * len(ids))
+            cursor.execute(
+                f"""
+                SELECT id, event_data, created_at, retry_count, last_error, account
+                FROM queued_events WHERE id IN ({placeholders})
+                """,
+                ids,
+            )
+            rows = cursor.fetchall()
+            if not rows:
+                return 0
+            self._move_rows_to_dead_letter(
+                cursor, rows,
+                lambda row: clock_held_reason(reasons[row[0]], row[4]),
+                now_iso, terminal=True,
+            )
+            count = cursor.rowcount
+        if count:
+            logger.warning(
+                "Held %d queued event(s) recorded under a wrong computer clock: "
+                "true time unknown, kept in dead_letter_events and never replayed",
+                count,
+            )
+        return count
+
     def evict_unstorable(
         self,
         *,
         now: Optional[datetime] = None,
         stale_after_days: int = EVENT_RETENTION_DAYS,
         last_error: Optional[str] = None,
+        clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]] = None,
     ) -> dict:
         """Move events the server can NEVER accept out of the active queue and
         into ``dead_letter_events`` BEFORE they are batched with storable events.
@@ -1154,6 +1374,10 @@ class OfflineQueue:
         evicted here can only be over-long-duration — real activity the server
         rejected for size — so it counts as ``real_loss`` and the caller warns.
         All zero/empty when the queue holds nothing unstorable.
+
+        ``clock_guard`` (#336): age is judged at the time the row will be sent
+        (see ``storable_after_clock_correction``), so a row the clock ledger
+        will CORRECT is not evicted for the age of its wrong recorded time.
 
         ``now`` is injectable for deterministic tests (defaults to UTC now).
         """
@@ -1205,10 +1429,28 @@ class OfflineQueue:
                 except (json.JSONDecodeError, TypeError):
                     # Unparseable payload → can never be stored → evict it.
                     ev = None
-                if is_event_storable(ev, stale_cutoff=stale_cutoff):
+                # A DEFER row (not ``settled``) is still evicted on its
+                # recorded age: eviction is reversible for the account that
+                # recorded it (the row moves to the dead-letter table and the
+                # replay, which never marks an unsettled row terminal, brings
+                # it back once the clock is confirmed), and keeping a
+                # 7-day-old row at the queue head would poison every batch it
+                # rides in. Like every dead-letter row, it does not survive a
+                # sign-in to a DIFFERENT account (bind_account discards them).
+                storable, judged, _settled, now_shift, _decision = (
+                    storable_after_clock_correction(
+                        ev, row_error, stale_cutoff=stale_cutoff,
+                        clock_guard=clock_guard,
+                    )
+                )
+                if storable:
                     continue
                 bucket_id = ev.get("bucket_id") if ev else None
                 ts = ev.get("timestamp") if ev else None
+                # The loss/benign split below reads the age of the event AS
+                # JUDGED (corrected when the ledger corrects it), the same
+                # time the eviction decision used.
+                judged_ts = judged.get("timestamp") if isinstance(judged, dict) else None
                 evict_ids.append(rid)
                 if bucket_id:
                     bucket_ids.add(str(bucket_id))
@@ -1220,7 +1462,9 @@ class OfflineQueue:
                 # for size — e.g. a >24h private_time span whose loss overbills the
                 # window via trailing-grace — so surface it as loss (warning),
                 # never a quiet "benign flush" info log.
-                if bool(bucket_id) and _timestamp_within(ts, stale_cutoff):
+                if bool(bucket_id) and _timestamp_within(
+                    judged_ts, stale_cutoff + now_shift
+                ):
                     real_loss += 1
                 else:
                     unstorable += 1
@@ -1456,6 +1700,7 @@ class OfflineQueue:
         stale_after_days: int = EVENT_RETENTION_DAYS,
         min_dead_age_seconds: Optional[float] = None,
         account: object = _BOUND,
+        clock_guard: Optional[Callable[[object, Optional[str]], ClockDecision]] = None,
     ) -> dict:
         """Resurrect dead-lettered rows that are STORABLE again — move them back
         into the live queue for another delivery attempt.
@@ -1517,6 +1762,17 @@ class OfflineQueue:
 
         Returns ``{examined, requeued, skipped_unstorable}`` — ``examined``
         counts only rows past the cooldown (younger rows aren't looked at).
+
+        ``clock_guard`` (#336) is asked about every otherwise-storable row,
+        with its stored ``last_error``, and answers a ``ClockDecision``.
+        Only PASS and CORRECT replay (the correction is applied at send);
+        HOLD marks the row terminal; DEFER, and any verdict this code does not
+        know, leave it for a later cycle (fail closed). A row recorded under a
+        wrong computer clock whose true time cannot be established is marked
+        TERMINAL with the reason and never resurrected: a row the server
+        refused as ``too_new`` is dated in the future, and once the real date
+        reaches its wrong timestamp the storability check alone would let it
+        through onto that day. ``defer`` leaves the row for a later cycle.
 
         ``now`` is injectable for deterministic tests (defaults to UTC now).
         """
@@ -1602,6 +1858,7 @@ class OfflineQueue:
             move_ids: list[int] = []
             new_rows: list[tuple] = []
             terminal_ids: list[int] = []
+            clock_held: list[tuple] = []
             examined = 0
             cursor_key = None
             while len(new_rows) < effective_limit and examined < self._REPLAY_MAX_SCAN:
@@ -1609,7 +1866,7 @@ class OfflineQueue:
                 if cursor_key is None:
                     cursor.execute(
                         """
-                        SELECT id, event_data, dropped_at, account
+                        SELECT id, event_data, dropped_at, account, last_error
                         FROM dead_letter_events
                         WHERE dropped_at <= ? AND terminal = 0 AND account IS ?
                         ORDER BY dropped_at ASC, id ASC
@@ -1620,7 +1877,7 @@ class OfflineQueue:
                 else:
                     cursor.execute(
                         """
-                        SELECT id, event_data, dropped_at, account
+                        SELECT id, event_data, dropped_at, account, last_error
                         FROM dead_letter_events
                         WHERE dropped_at <= ? AND terminal = 0 AND account IS ?
                           AND (dropped_at, id) > (?, ?)
@@ -1657,7 +1914,21 @@ class OfflineQueue:
                     # healthy neighbours to the drop ceiling; the re-eviction
                     # restamped ``dropped_at``, restarting the cooldown, so the
                     # loop repeated every 30 min for the full retention window.
-                    if not is_event_storable(ev, stale_cutoff=stale_cutoff):
+                    storable, judged, settled, now_shift, decision = (
+                        storable_after_clock_correction(
+                            ev, row[4], stale_cutoff=stale_cutoff,
+                            clock_guard=clock_guard,
+                        )
+                    )
+                    if not storable and not settled:
+                        # The clock ledger cannot place this row yet (DEFER),
+                        # or cannot tell what time it is now (the current
+                        # setting is unconfirmed): its recorded age may be
+                        # the age of a wrong clock, and the next heartbeat
+                        # may correct it. A terminal mark is irreversible,
+                        # so the row waits for a later cycle instead.
+                        continue
+                    if not storable:
                         # Mark - never delete - a row the server can never
                         # accept again, so it leaves the candidate ordering
                         # instead of holding its slot forever.
@@ -1682,20 +1953,52 @@ class OfflineQueue:
                         # shrink the window for a SKIP (reversible), and must
                         # not thereby widen a durable mark.
                         if is_permanently_unstorable(
-                            ev, terminal_cutoff=terminal_cutoff
+                            judged, terminal_cutoff=terminal_cutoff + now_shift
                         ):
                             terminal_ids.append(dead_id)
                         continue
+                    if clock_guard is not None:
+                        # Asked once, in storable_after_clock_correction
+                        # (every row with a guard is asked there).
+                        if decision.verdict is Verdict.HOLD:
+                            clock_held.append((dead_id, decision.reason, row[4]))
+                            continue
+                        if not getattr(decision.verdict, "sends", False):
+                            continue  # DEFER, or a verdict unknown here: fail closed
                     move_ids.append(dead_id)
                     # Re-enter with a fresh created_at and retry_count 0,
-                    # still owned by the account that recorded it.
-                    new_rows.append((raw, requeued_at, row[3]))
+                    # still owned by the account that recorded it. A
+                    # ``too_new`` rejection travels with it (#336): it is the
+                    # only record that this row was dated under a clock that
+                    # was ahead, and the drain's clock check reads it.
+                    new_rows.append((
+                        raw, requeued_at, row[3],
+                        row[4] if was_rejected_too_new(row[4]) else None,
+                    ))
 
             if examined == 0:
                 return {"examined": 0, "requeued": 0, "skipped_unstorable": 0,
                         "marked_terminal": 0}
 
             marked = self._mark_terminal_rows(cursor, terminal_ids)
+            if clock_held:
+                cursor.executemany(
+                    "UPDATE dead_letter_events SET terminal = 1, last_error = ? "
+                    "WHERE id = ?",
+                    [
+                        (
+                            clock_held_reason(why, prev),
+                            dead_id,
+                        )
+                        for dead_id, why, prev in clock_held
+                    ],
+                )
+                marked += len(clock_held)
+                logger.warning(
+                    "Dead-letter replay: held %d event(s) recorded under a wrong "
+                    "computer clock — true time unknown, never replayed",
+                    len(clock_held),
+                )
 
             if not move_ids:
                 return {
@@ -1706,8 +2009,8 @@ class OfflineQueue:
                 }
 
             cursor.executemany(
-                "INSERT INTO queued_events (event_data, created_at, account) "
-                "VALUES (?, ?, ?)",
+                "INSERT INTO queued_events (event_data, created_at, account, "
+                "last_error) VALUES (?, ?, ?, ?)",
                 new_rows,
             )
             placeholders = ",".join("?" * len(move_ids))
