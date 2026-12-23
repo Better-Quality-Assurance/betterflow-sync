@@ -19,7 +19,9 @@ try:
         ClockDecision,
         Verdict,
         corrected_copy,
+        format_refusal_mark,
         parse_event_timestamp,
+        parse_refusal_mark,
         was_rejected_too_new,
     )
 except ImportError:
@@ -30,7 +32,9 @@ except ImportError:
         ClockDecision,
         Verdict,
         corrected_copy,
+        format_refusal_mark,
         parse_event_timestamp,
+        parse_refusal_mark,
         was_rejected_too_new,
     )
 
@@ -1005,9 +1009,21 @@ class OfflineQueue:
         if not event_ids:
             return
         if last_error is not None:
-            last_error = str(last_error)[:_MAX_LAST_ERROR_CHARS]
+            full = str(last_error)
+            last_error = full[:_MAX_LAST_ERROR_CHARS]
+            if was_rejected_too_new(full) and not was_rejected_too_new(last_error):
+                # The cap must never cut off the too_new marker (a long
+                # multi-reason summary can name it late): the clock check
+                # reads it (#336). Kept right after any clock-at-refusal mark.
+                mark = parse_refusal_mark(full)
+                prefix = format_refusal_mark(mark) if mark is not None else ""
+                last_error = (
+                    f"{prefix}{TOO_NEW_REASON}; {full[len(prefix):]}"
+                )[:_MAX_LAST_ERROR_CHARS]
 
-        with self._cursor() as cursor:
+        # IMMEDIATE: the sticky-marker branch below reads each row's reason
+        # and writes it back; nothing may change it in between.
+        with self._cursor(immediate=True) as cursor:
             placeholders = ",".join("?" * len(event_ids))
             if last_error is None:
                 cursor.execute(
@@ -1018,24 +1034,40 @@ class OfflineQueue:
                     """,
                     event_ids,
                 )
-            else:
-                # A row the server once refused as dated in the future keeps
-                # that marker through later, different failures: the clock
-                # check reads it (#336), and losing it would send the event
-                # on its wrong date.
-                sticky = f"{TOO_NEW_REASON}; {last_error}"[:_MAX_LAST_ERROR_CHARS]
+            elif was_rejected_too_new(last_error):
+                # A new too_new refusal replaces the old reason whole, its
+                # clock-at-refusal mark included (or the lack of one).
                 cursor.execute(
                     f"""
                     UPDATE queued_events
-                    SET retry_count = retry_count + 1,
-                        last_error = CASE
-                            WHEN instr(COALESCE(last_error, ''), ?) > 0
-                                 AND instr(?, ?) = 0
-                            THEN ? ELSE ? END
+                    SET retry_count = retry_count + 1, last_error = ?
                     WHERE id IN ({placeholders})
                     """,
-                    [TOO_NEW_REASON, last_error, TOO_NEW_REASON, sticky,
-                     last_error, *event_ids],
+                    [last_error, *event_ids],
+                )
+            else:
+                # A row the server once refused as dated in the future keeps
+                # that marker, AND the clock setting the refusal happened
+                # under (clock_skew.parse_refusal_mark), through later,
+                # different failures: the clock check reads both (#336), and
+                # losing the marker would send the event on its wrong date.
+                # Per row, because each row's mark is its own.
+                cursor.execute(
+                    f"SELECT id, last_error FROM queued_events WHERE id IN ({placeholders})",
+                    event_ids,
+                )
+                updates = []
+                for row_id, old in cursor.fetchall():
+                    new = last_error
+                    if was_rejected_too_new(old):
+                        mark = parse_refusal_mark(old)
+                        prefix = format_refusal_mark(mark) if mark is not None else ""
+                        new = f"{prefix}{TOO_NEW_REASON}; {last_error}"[:_MAX_LAST_ERROR_CHARS]
+                    updates.append((new, row_id))
+                cursor.executemany(
+                    "UPDATE queued_events SET retry_count = retry_count + 1, "
+                    "last_error = ? WHERE id = ?",
+                    updates,
                 )
 
     def failed_event_summary(

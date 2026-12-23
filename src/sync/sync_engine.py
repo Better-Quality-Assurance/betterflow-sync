@@ -55,7 +55,9 @@ try:
         Verdict,
         corrected_copy,
         describe_offset,
+        format_refusal_mark,
         is_skewed_offset,
+        parse_refusal_mark,
         was_rejected_too_new,
     )
     from .queue import (
@@ -92,7 +94,9 @@ except ImportError:
         Verdict,
         corrected_copy,
         describe_offset,
+        format_refusal_mark,
         is_skewed_offset,
+        parse_refusal_mark,
         was_rejected_too_new,
     )
     from sync.queue import (
@@ -1853,7 +1857,41 @@ class SyncEngine:
         own stored rejection says whether the server already found it dated
         in the future. Used by the queue drain and, as ``clock_guard``, by
         OfflineQueue.requeue_storable_dead_letter, so both read it alike."""
-        return self._clock.decide(ev, prior_too_new=was_rejected_too_new(last_error))
+        return self._clock.decide(
+            ev, prior_too_new=was_rejected_too_new(last_error),
+            refused_under=parse_refusal_mark(last_error),
+        )
+
+    def _record_row_rejections(
+        self, event_ids, events, failed_ids, errors, reason, decided, mark,
+    ) -> None:
+        """THE write of a rejected queue batch's reasons (both drain branches).
+
+        A row refused as ``too_new`` that went out AS RECORDED (verdict PASS)
+        also gets the clock setting the refusal happened under (``mark``,
+        clock_skew.RefusalMark), so the clock check can later tell a refusal
+        its owning setting explains (corrected) from one under an earlier
+        setting (held). A row sent corrected, or with no mark (the clock
+        changed during the send), gets none: held, never guessed."""
+        by_row = dict(zip(event_ids, events))
+        for ids, row_reason in _split_too_new_rows(
+            event_ids, events, failed_ids, errors, reason
+        ):
+            if mark is None or not was_rejected_too_new(row_reason):
+                self.queue.increment_retry(ids, row_reason)
+                continue
+            as_recorded = [
+                i for i in ids
+                if getattr((decided or {}).get(id(by_row.get(i))), "verdict", None)
+                is Verdict.PASS
+            ]
+            rest = [i for i in ids if i not in as_recorded]
+            if as_recorded:
+                self.queue.increment_retry(
+                    as_recorded, format_refusal_mark(mark) + row_reason
+                )
+            if rest:
+                self.queue.increment_retry(rest, row_reason)
 
     def _sync_cycle(self) -> SyncStats:
         """Perform a sync cycle.
@@ -5011,7 +5049,14 @@ class SyncEngine:
                 # once, per row, above), and _egress_send uses it, so nothing
                 # in this batch is held back for the clock: the result is the
                 # server's answer about every row.
+                # The clock setting this batch is sent under, kept only if it
+                # is still the same one after the answer (a step or a merge
+                # during the send makes the refusal's setting unknown).
+                mark = self._clock.refusal_mark()
                 result = self._egress_send(events, decided=decided)
+                after = self._clock.refusal_mark()
+                if mark is None or after is None or after.segment_start != mark.segment_start:
+                    mark = None
                 if result.success:
                     self.queue.remove(event_ids)
                     stats.events_sent += result.events_synced
@@ -5089,10 +5134,10 @@ class SyncEngine:
                             len(failed_ids), len(event_ids),
                             _truncate_reason_for_log(reason),
                         )
-                        for ids, row_reason in _split_too_new_rows(
-                            event_ids, events, failed_ids, result.errors, reason
-                        ):
-                            self.queue.increment_retry(ids, row_reason)
+                        self._record_row_rejections(
+                            event_ids, events, failed_ids, result.errors,
+                            reason, decided, mark,
+                        )
                     processed += len(succeeded_ids)
                 else:
                     # Whole-batch failure with no per-event verdict. Only count
@@ -5141,10 +5186,10 @@ class SyncEngine:
                             len(event_ids), source,
                             _truncate_reason_for_log(reason),
                         )
-                        for ids, row_reason in _split_too_new_rows(
-                            event_ids, events, set(event_ids), result.errors, reason
-                        ):
-                            self.queue.increment_retry(ids, row_reason)
+                        self._record_row_rejections(
+                            event_ids, events, set(event_ids), result.errors,
+                            reason, decided, mark,
+                        )
                     elif (
                         self._queue_consecutive_failures >= self._STUCK_HEAD_CEILING
                         and not self._batch_has_storable_activity(events)

@@ -1863,3 +1863,250 @@ def test_now_correction_is_none_until_confirmed_and_zero_on_a_right_clock():
     assert r.ledger.decide(ev).now_offset is None
     r.tick(30); r.read(); r.tick(30); r.read()
     assert abs(r.ledger.decide(ev).now_offset + 8 * _DAY) < 1
+
+
+# -- audit round 5, finding 1: a too_new refusal the recording setting explains --
+
+
+def _refused_under_the_current_unmeasured_setting(r, *, via_bound: bool):
+    """Device 20 just upgraded (no saved ledger), clock 258000 s ahead. The
+    measure-first heartbeat gives no reading (failed, or ``via_bound``: three
+    heartbeats with no server_time), so a live event goes out as recorded
+    and the server refuses it ``too_new``. Returns (event, recorded wall
+    time, the RefusalMark taken at the send)."""
+    from src.sync.clock_skew import Verdict
+
+    r.off = _DEV20_SKEW
+    r.ledger.observe()
+    if via_bound:
+        for _ in range(3):
+            r.tick(60); r.ledger.note_unusable_reading()
+    else:
+        r.tick(30)
+    at = r.wall[0] - 10
+    ev = r.ev("live", at, 5)
+    assert r.ledger.decide(ev).verdict is Verdict.PASS   # sent as recorded
+    return ev, at, r.ledger.refusal_mark()
+
+
+def test_too_new_refused_under_its_own_setting_is_corrected_once_that_setting_is_confirmed():
+    """Two good heartbeats then confirm the SAME setting the row was recorded
+    and refused under (no clock change since start-up): its true time is
+    recorded + offset, exactly. Was (461f839): HOLD, terminal."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    ev, at, mark = _refused_under_the_current_unmeasured_setting(r, via_bound=False)
+    r.tick(60); r.ledger.observe(); r.read(); r.tick(60); r.read()
+    d = r.ledger.decide(ev, prior_too_new=True, refused_under=mark)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - _DEV20_SKEW) < 1, d
+    # Control: the same row with no record of its refusal's setting (every
+    # pre-upgrade row) is still held.
+    assert r.ledger.decide(ev, prior_too_new=True).verdict is Verdict.HOLD
+
+
+def test_too_new_refused_while_unmeasurable_is_corrected_once_a_reading_arrives():
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    ev, at, mark = _refused_under_the_current_unmeasured_setting(r, via_bound=True)
+    r.tick(60); r.read()   # trusted on one reading (the bound)
+    d = r.ledger.decide(ev, prior_too_new=True, refused_under=mark)
+    assert d.verdict is Verdict.CORRECT and abs(d.offset - _DEV20_SKEW) < 1, d
+
+
+def test_too_new_refused_under_an_earlier_bigger_skew_is_held_even_with_its_mark():
+    """The mark names the +8 day setting the refusal happened under; the row
+    now sits in the +3 day segment's wall range. Different setting: held."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.off = -8 * _DAY
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    row = r.ev("under-8d", r.wall[0] - 10, 60)
+    mark = r.ledger.refusal_mark()
+    r.tick(60)
+    r.wall[0] -= 5 * _DAY; r.off = -3 * _DAY          # clock set back to +3 days
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    for _ in range(5 * 24 + 2):
+        r.tick(3600); r.ledger.observe(); r.read()
+    d = r.ledger.decide(row, prior_too_new=True, refused_under=mark)
+    assert d.verdict is Verdict.HOLD, d
+
+
+def test_too_new_refused_under_a_healthy_setting_is_held_even_with_its_mark():
+    """A right clock cannot explain a too_new refusal, mark or not."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    row = r.ev("future", r.wall[0] + 2 * 86400, 60)
+    mark = r.ledger.refusal_mark()
+    for _ in range(3 * 24):
+        r.tick(3600); r.ledger.observe(); r.read()
+    assert r.ledger.decide(row, prior_too_new=True, refused_under=mark).verdict is Verdict.HOLD
+
+
+def test_a_row_recorded_after_its_refusal_mark_is_not_explained_by_it():
+    """A mark older than the row (it cannot have been refused before it was
+    recorded) does not explain the refusal: held."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    mark = r.ledger.refusal_mark()
+    r.tick(600)
+    row = r.ev("later", r.wall[0] - 10, 5)
+    assert r.ledger.decide(row, prior_too_new=True, refused_under=mark).verdict is Verdict.HOLD
+    # Control: a mark taken after it was recorded explains it.
+    later = r.ledger.refusal_mark()
+    assert r.ledger.decide(row, prior_too_new=True, refused_under=later).verdict is Verdict.CORRECT
+
+
+def _refuse_too_new(eng):
+    eng.bf.send_events = Mock(side_effect=lambda events, **kw: SyncResult(
+        success=False, events_synced=0, accepted_ids=[],
+        errors=[{"event": e["id"], "reason": "too_new"} for e in events]))
+
+
+def _accept_all(eng):
+    eng.bf.send_events = Mock(side_effect=lambda events, **kw: SyncResult(
+        success=True, events_synced=len(events), accepted_ids=[e["id"] for e in events]))
+
+
+def test_engine_corrects_a_too_new_row_refused_under_its_own_setting(tmp_path):
+    """Through the real drain: the refusal's setting is recorded on the row
+    by the engine, and once that setting is confirmed the row is sent at its
+    true time instead of being held."""
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    eng = _engine(tmp_path)
+    eng._clock = r.ledger
+    r.ledger.observe(); r.tick(30)
+    at = r.wall[0] - 10
+    eng.queue.enqueue([r.ev("live", at, 5)])
+    _refuse_too_new(eng)
+    _drain(eng)
+    row = eng.queue.dequeue(10)[0]
+    from src.sync.clock_skew import parse_refusal_mark, was_rejected_too_new
+    assert was_rejected_too_new(row.last_error), row.last_error
+    assert parse_refusal_mark(row.last_error) is not None, row.last_error
+    _accept_all(eng)
+    r.tick(60); r.ledger.observe(); r.read(); r.tick(60); r.read()
+    _drain(eng); _drain(eng)
+    sent = _sent(eng)
+    assert "live" in sent, ("recoverable row not sent", eng.queue.dead_letter_count())
+    true = datetime.fromtimestamp(at + _DEV20_SKEW, tz=timezone.utc)
+    assert _close(sent["live"], true, seconds=1), sent
+
+
+def test_engine_marks_only_rows_sent_as_recorded(tmp_path):
+    """A row the server refused although it went out CORRECTED gets no mark:
+    its correction did not explain the refusal, so it must stay held."""
+    from src.sync.clock_skew import parse_refusal_mark, was_rejected_too_new
+
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    eng = _engine(tmp_path)
+    eng._clock = r.ledger
+    eng.queue.enqueue([r.ev("corrected", r.wall[0] - 10, 5)])
+    _refuse_too_new(eng)
+    _drain(eng)
+    row = eng.queue.dequeue(10)[0]
+    assert was_rejected_too_new(row.last_error), row.last_error
+    assert parse_refusal_mark(row.last_error) is None, row.last_error
+
+
+def test_a_refusal_mark_survives_a_later_different_failure_and_the_dead_letter_round_trip():
+    from src.sync.clock_skew import (
+        ClockDecision, RefusalMark, Verdict, format_refusal_mark, parse_refusal_mark,
+    )
+
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    mark = RefusalMark(_T0, _T0 + 50.25)
+    q.enqueue([_event("e", datetime.now(timezone.utc))])
+    ids = [x.id for x in q.dequeue(10)]
+    q.increment_retry(ids, format_refusal_mark(mark) + "1 event(s) rejected: too_new")
+    q.increment_retry(ids, "duplicate_key")
+    row = q.dequeue(10)[0]
+    assert parse_refusal_mark(row.last_error) == mark, row.last_error
+    assert "duplicate_key" in row.last_error
+    for _ in range(3):
+        q.increment_retry(ids, "duplicate_key")
+    q.remove_failed(max_retries=5, now=datetime.now(timezone.utc) - timedelta(hours=2))
+    assert q.dead_letter_count() == 1
+    seen = []
+
+    def guard(e, err):
+        seen.append(err)
+        return ClockDecision(Verdict.PASS)
+
+    q.requeue_storable_dead_letter(min_dead_age_seconds=0, clock_guard=guard)
+    assert [parse_refusal_mark(err) for err in seen] == [mark], seen
+    assert q.size() == 1
+    assert parse_refusal_mark(q.dequeue(10)[0].last_error) == mark
+
+
+def test_the_length_cap_never_cuts_off_the_too_new_marker_or_its_refusal_mark():
+    from src.sync.clock_skew import (
+        RefusalMark, format_refusal_mark, parse_refusal_mark, was_rejected_too_new,
+    )
+
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([_event("e", datetime.now(timezone.utc))])
+    ids = [x.id for x in q.dequeue(10)]
+    mark = RefusalMark(_T0, _T0 + 1.5)
+    long_summary = "9 event(s) rejected: " + ", ".join(
+        f"reason_{i} x1" for i in range(60)) + ", too_new x1"
+    assert len(long_summary) > 600
+    q.increment_retry(ids, format_refusal_mark(mark) + long_summary)
+    row = q.dequeue(10)[0]
+    assert len(row.last_error) <= 500
+    assert was_rejected_too_new(row.last_error), row.last_error
+    assert parse_refusal_mark(row.last_error) == mark, row.last_error
+
+
+def test_engine_drops_the_refusal_mark_when_the_clock_changes_during_the_send(tmp_path):
+    """The clock is set during the send: the refusal's setting is unknown, so
+    the row carries no mark and stays held, never corrected by a guess."""
+    from src.sync.clock_skew import parse_refusal_mark, was_rejected_too_new
+
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    eng = _engine(tmp_path)
+    eng._clock = r.ledger
+    r.ledger.observe(); r.tick(30)
+    eng.queue.enqueue([r.ev("live", r.wall[0] - 10, 5)])
+
+    def refuse_and_set_clock(events, **kw):
+        r.wall[0] -= 3 * _DAY
+        r.ledger.observe()
+        return SyncResult(success=False, events_synced=0, accepted_ids=[],
+                          errors=[{"event": e["id"], "reason": "too_new"} for e in events])
+
+    eng.bf.send_events = Mock(side_effect=refuse_and_set_clock)
+    _drain(eng)
+    row = eng.queue.dequeue(10)[0]
+    assert was_rejected_too_new(row.last_error), row.last_error
+    assert parse_refusal_mark(row.last_error) is None, row.last_error
+
+
+def test_engine_marks_a_too_new_row_in_a_partially_accepted_batch(tmp_path):
+    from src.sync.clock_skew import parse_refusal_mark, was_rejected_too_new
+
+    r = _Rig()
+    r.off = _DEV20_SKEW
+    eng = _engine(tmp_path)
+    eng._clock = r.ledger
+    r.ledger.observe(); r.tick(30)
+    eng.queue.enqueue([r.ev("ok", r.wall[0] - 20, 5), r.ev("refused", r.wall[0] - 10, 5)])
+    eng.bf.send_events = Mock(return_value=SyncResult(
+        success=False, events_synced=1, accepted_ids=["ok"],
+        errors=[{"event": "refused", "reason": "too_new"}]))
+    _drain(eng)
+    rows = eng.queue.dequeue(10)
+    assert [x.event_data["id"] for x in rows] == ["refused"]
+    assert was_rejected_too_new(rows[0].last_error), rows[0].last_error
+    assert parse_refusal_mark(rows[0].last_error) is not None, rows[0].last_error

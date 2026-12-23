@@ -20,9 +20,9 @@ measurement into three decisions:
   clock). It waits in the offline queue for the next heartbeat.
 * **Hold** an event whose true time can never be established (recorded
   before this agent could measure the clock during a skew episode, or across
-  a clock change, or rejected by the server as dated in the future: when
-  the refusal happened is not kept, so no measured offset can be shown to
-  explain it). Held events are kept in the dead-letter table marked
+  a clock change, or rejected by the server as dated in the future under a
+  clock setting other than the measured one that recorded it, or with no
+  record of the setting it was refused under). Held events are kept in the dead-letter table marked
   terminal, with a reason, and are never replayed: a lost hour is visible in
   ``dead_letter_count``; an hour credited to the wrong day is not.
 
@@ -49,13 +49,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,45 @@ def was_rejected_too_new(last_error: object) -> bool:
     """True when a stored rejection says the server found the event dated in
     the future: the event was recorded under a clock that was ahead."""
     return isinstance(last_error, str) and TOO_NEW_REASON in last_error
+
+
+class RefusalMark(NamedTuple):
+    """The clock setting a ``too_new`` refusal happened under: the segment
+    open when the row was sent (identified by its ``start``, which a
+    segment keeps for life, persisted and reloaded) and the wall time of the
+    send on that setting's clock. Stored at the head of the row's
+    ``last_error`` so it travels everywhere the ``too_new`` marker does
+    (retries, the dead-letter move, the replay)."""
+
+    segment_start: float
+    wall: float
+
+
+_REFUSAL_MARK_RE = re.compile(
+    r"\[clock-at-refusal s=(-?[0-9][0-9.e+-]*) w=(-?[0-9][0-9.e+-]*)\] "
+)
+
+
+def format_refusal_mark(mark: RefusalMark) -> str:
+    """THE stored form of a RefusalMark: a prefix of ``last_error``, ending
+    in one space. ``repr`` round-trips the floats exactly."""
+    return f"[clock-at-refusal s={mark.segment_start!r} w={mark.wall!r}] "
+
+
+def parse_refusal_mark(last_error: object) -> Optional[RefusalMark]:
+    """The RefusalMark at the START of a stored ``last_error``, or None (no
+    mark: a pre-upgrade row, a row sent corrected, a mark lost to a clock
+    change during the send). Anchored at the start, where only the agent
+    writes, never inside server-supplied text."""
+    if not isinstance(last_error, str):
+        return None
+    m = _REFUSAL_MARK_RE.match(last_error)
+    if m is None:
+        return None
+    try:
+        return RefusalMark(float(m.group(1)), float(m.group(2)))
+    except ValueError:
+        return None
 
 
 def describe_offset(offset_seconds: float) -> str:
@@ -685,6 +725,16 @@ class ClockLedger:
             offset = hits[0].offset
             return offset if is_skewed_offset(offset) else None
 
+    def refusal_mark(self) -> Optional[RefusalMark]:
+        """The current clock setting and wall time, taken around a send so a
+        ``too_new`` refusal can later be tied to the setting it happened
+        under (see ``_refusal_explained_locked``). None before the first
+        observation."""
+        with self._lock:
+            if self._open is None:
+                return None
+            return RefusalMark(self._open.start, self._wall())
+
     def wants_measurement(self) -> bool:
         """True while the current clock setting has not been confirmed, so
         the caller should heartbeat now rather than at its usual cadence."""
@@ -806,11 +856,19 @@ class ClockLedger:
                 return True
         return False
 
-    def decide(self, event: object, *, prior_too_new: bool = False) -> ClockDecision:
+    def decide(
+        self,
+        event: object,
+        *,
+        prior_too_new: bool = False,
+        refused_under: Optional[RefusalMark] = None,
+    ) -> ClockDecision:
         """What to do with one event before it goes on the wire.
 
         ``prior_too_new``: the server already refused this event as dated in
         the future, so it was recorded under a clock that was ahead.
+        ``refused_under``: the clock setting that refusal happened under,
+        when it was recorded (``parse_refusal_mark``); None when unknown.
 
         Every DEFER is bounded twice. It waits on a reading of the current
         clock setting, and after UNUSABLE_READINGS_LIMIT heartbeats that
@@ -826,7 +884,7 @@ class ClockLedger:
         """
         with self._lock:
             return replace(
-                self._decide_locked(event, prior_too_new),
+                self._decide_locked(event, prior_too_new, refused_under),
                 now_offset=self._now_offset_locked(),
             )
 
@@ -842,7 +900,37 @@ class ClockLedger:
             return 0.0
         return None
 
-    def _decide_locked(self, event: object, prior_too_new: bool) -> ClockDecision:
+    def _refusal_explained_locked(
+        self, owner: _Segment, start: float, mark: Optional[RefusalMark]
+    ) -> bool:
+        """A ``too_new`` refusal is explained by ``owner``'s offset, so the
+        row may be corrected by it, only when all of these hold:
+
+        * the refusal happened under ``owner`` itself (the recorded mark names
+          its start). A refusal under an EARLIER setting says nothing about
+          this one: a row refused under +8 days lands inside a +3 day
+          segment's wall range once that clock passes its timestamp, and
+          correcting it by -3 days still misdates it by 5;
+        * the row was recorded before the refusal on that same clock
+          (corrected time <= refusal time);
+        * sent as recorded, the server, at the refusal's true time ``wall +
+          offset``, would have refused it (a right clock, or an offset too
+          small, does not explain it).
+
+        No mark (every pre-upgrade row, a row sent corrected, a clock change
+        during the send) or a merged-away segment: not explained, held."""
+        if mark is None or owner.offset is None:
+            return False
+        if abs(owner.start - mark.segment_start) > 1e-6:
+            return False
+        if start > mark.wall + _EDGE_SLACK_SECONDS:
+            return False
+        return start > mark.wall + owner.offset + SKEW_TOLERANCE_SECONDS
+
+    def _decide_locked(
+        self, event: object, prior_too_new: bool,
+        refused_under: Optional[RefusalMark] = None,
+    ) -> ClockDecision:
         if not isinstance(event, dict):
             return ClockDecision(Verdict.PASS)
         start = _parse_ts(event.get("timestamp"))
@@ -888,16 +976,16 @@ class ClockLedger:
         else:
             owner = None
 
-        if owner is not None and owner.stable and prior_too_new:
+        if (
+            owner is not None and owner.stable and prior_too_new
+            and not self._refusal_explained_locked(owner, start, refused_under)
+        ):
             # The server found this row dated in the future when it was
             # sent. A right clock cannot have recorded it, and a wrong one
-            # explains it only by an offset at least as large as the
-            # row's lead over the server AT THE REFUSAL, which is not
-            # stored: a row refused under +8 days lands inside a +3 day
-            # segment's wall range once that clock passes its timestamp,
-            # and "correcting" it by -3 days still misdates it by 5. A
-            # segment covering it in wall time is therefore not evidence
-            # of its true time: held, never sent.
+            # explains it only when the refusal happened under that same
+            # setting (_refusal_explained_locked). A segment covering it in
+            # wall time is otherwise not evidence of its true time: held,
+            # never sent. Explained: corrected below like any other row.
             why = "rejected by the server as dated in the future"
             return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
 
