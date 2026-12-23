@@ -181,6 +181,11 @@ class RefusalMark(NamedTuple):
     segment_start: float
     wall: float
 
+    def same_setting(self, segment_start: float) -> bool:
+        """THE "is this the setting the mark names?" test (exact up to
+        float noise)."""
+        return abs(self.segment_start - segment_start) <= 1e-6
+
 
 _REFUSAL_MARK_RE = re.compile(
     r"\[clock-at-refusal s=(-?[0-9][0-9.e+-]*) w=(-?[0-9][0-9.e+-]*)\] "
@@ -191,6 +196,24 @@ def format_refusal_mark(mark: RefusalMark) -> str:
     """THE stored form of a RefusalMark: a prefix of ``last_error``, ending
     in one space. ``repr`` round-trips the floats exactly."""
     return f"[clock-at-refusal s={mark.segment_start!r} w={mark.wall!r}] "
+
+
+def split_refusal_mark(text: str) -> tuple[Optional[RefusalMark], str]:
+    """``text`` split into its leading RefusalMark (or None) and the rest."""
+    m = _REFUSAL_MARK_RE.match(text)
+    mark = parse_refusal_mark(text)
+    if m is None or mark is None:
+        return None, text
+    return mark, text[m.end():]
+
+
+def compose_too_new_reason(mark: Optional[RefusalMark], rest: str) -> str:
+    """THE stored layout of a reason that must keep its ``too_new`` marker:
+    the clock-at-refusal mark (if any), then the marker, then ``rest``. The
+    queue writes it whenever a later failure or the length cap would lose
+    the marker."""
+    prefix = format_refusal_mark(mark) if mark is not None else ""
+    return f"{prefix}{TOO_NEW_REASON}; {rest}"
 
 
 def parse_refusal_mark(last_error: object) -> Optional[RefusalMark]:
@@ -921,7 +944,7 @@ class ClockLedger:
         during the send) or a merged-away segment: not explained, held."""
         if mark is None or owner.offset is None:
             return False
-        if abs(owner.start - mark.segment_start) > 1e-6:
+        if not mark.same_setting(owner.start):
             return False
         if start > mark.wall + _EDGE_SLACK_SECONDS:
             return False

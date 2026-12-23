@@ -5055,7 +5055,7 @@ class SyncEngine:
                 mark = self._clock.refusal_mark()
                 result = self._egress_send(events, decided=decided)
                 after = self._clock.refusal_mark()
-                if mark is None or after is None or after.segment_start != mark.segment_start:
+                if mark is None or after is None or not mark.same_setting(after.segment_start):
                     mark = None
                 if result.success:
                     self.queue.remove(event_ids)

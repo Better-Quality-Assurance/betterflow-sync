@@ -15,26 +15,24 @@ try:
     from ..config import Config, MAX_QUEUE_SIZE
     from .clock_skew import (
         EVENT_RETENTION_DAYS,
-        TOO_NEW_REASON,
         ClockDecision,
         Verdict,
+        compose_too_new_reason,
         corrected_copy,
-        format_refusal_mark,
         parse_event_timestamp,
-        parse_refusal_mark,
+        split_refusal_mark,
         was_rejected_too_new,
     )
 except ImportError:
     from config import Config, MAX_QUEUE_SIZE
     from sync.clock_skew import (
         EVENT_RETENTION_DAYS,
-        TOO_NEW_REASON,
         ClockDecision,
         Verdict,
+        compose_too_new_reason,
         corrected_copy,
-        format_refusal_mark,
         parse_event_timestamp,
-        parse_refusal_mark,
+        split_refusal_mark,
         was_rejected_too_new,
     )
 
@@ -1015,10 +1013,8 @@ class OfflineQueue:
                 # The cap must never cut off the too_new marker (a long
                 # multi-reason summary can name it late): the clock check
                 # reads it (#336). Kept right after any clock-at-refusal mark.
-                mark = parse_refusal_mark(full)
-                prefix = format_refusal_mark(mark) if mark is not None else ""
-                last_error = (
-                    f"{prefix}{TOO_NEW_REASON}; {full[len(prefix):]}"
+                last_error = compose_too_new_reason(
+                    *split_refusal_mark(full)
                 )[:_MAX_LAST_ERROR_CHARS]
 
         # IMMEDIATE: the sticky-marker branch below reads each row's reason
@@ -1060,9 +1056,8 @@ class OfflineQueue:
                 for row_id, old in cursor.fetchall():
                     new = last_error
                     if was_rejected_too_new(old):
-                        mark = parse_refusal_mark(old)
-                        prefix = format_refusal_mark(mark) if mark is not None else ""
-                        new = f"{prefix}{TOO_NEW_REASON}; {last_error}"[:_MAX_LAST_ERROR_CHARS]
+                        mark, _ = split_refusal_mark(old)
+                        new = compose_too_new_reason(mark, last_error)[:_MAX_LAST_ERROR_CHARS]
                     updates.append((new, row_id))
                 cursor.executemany(
                     "UPDATE queued_events SET retry_count = retry_count + 1, "
