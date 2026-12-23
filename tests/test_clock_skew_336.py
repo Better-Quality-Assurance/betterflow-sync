@@ -2299,6 +2299,18 @@ def test_a_refusal_under_a_segment_merged_into_an_older_one_is_still_explained()
     assert d.verdict is Verdict.CORRECT and abs(d.offset - _DEV20_SKEW) < 1, d
 
 
+def test_a_merged_owner_does_not_accept_another_settings_refusal_mark():
+    """Absorbed starts widen what the owner names only by those exact starts: a
+    mark from any other setting still does not explain the refusal (held)."""
+    from src.sync.clock_skew import RefusalMark, Verdict
+
+    r, ev, mark = _refused_on_restart_after_a_long_gap(9)
+    assert len(r.ledger._segments) == 1 and r.ledger._segments[0].absorbed_starts
+    other = RefusalMark(mark.segment_start - 1000.0, mark.wall)
+    assert r.ledger.decide(ev, prior_too_new=True, refused_under=other).verdict is Verdict.HOLD
+    assert r.ledger.decide(ev, prior_too_new=True, refused_under=mark).verdict is Verdict.CORRECT
+
+
 def test_absorbed_segment_starts_survive_a_restart():
     """The absorbed starts are persisted: after another restart the same mark
     still names the merged setting."""
