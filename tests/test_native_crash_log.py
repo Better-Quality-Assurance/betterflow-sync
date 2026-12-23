@@ -14,6 +14,7 @@ dump must land in the log directory.
 """
 
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -42,7 +43,21 @@ def _child_env(home: Path) -> dict:
 def test_segfault_with_null_stderr_writes_the_dump_into_the_log_dir(tmp_path):
     script = textwrap.dedent(
         """
-        import faulthandler, os, sys
+        import faulthandler, os, signal, sys
+        # Exit quietly once faulthandler has written its dump. Without this the
+        # child dies of SIGSEGV, and on macOS a framework Python (Python.app)
+        # then pops a "Python quit unexpectedly" window and files a crash
+        # report on EVERY test run.
+        # How it runs: faulthandler.enable() (in entry_point) saves the
+        # handler installed here; on the signal it writes the dump, restores
+        # this handler and re-raises. CPython's C handler only sets a flag and
+        # returns, and because faulthandler._sigsegv() SENDS the signal with
+        # raise() rather than faulting on an address, execution resumes and
+        # the lambda runs at the next bytecode. (A real hardware fault would
+        # re-execute the faulting instruction instead, so this trick is for
+        # _sigsegv() only.) Measured: the child exits 139 with the dump
+        # written, and no crash report appears.
+        signal.signal(signal.SIGSEGV, lambda signum, frame: os._exit(128 + signum))
         # The windowed-build condition: no console, stderr is the null device.
         sys.stderr = open(os.devnull, "w")
         import src.entry_point  # noqa: F401  (startup wiring under test)
@@ -59,7 +74,10 @@ def test_segfault_with_null_stderr_writes_the_dump_into_the_log_dir(tmp_path):
         text=True,
         timeout=60,
     )
-    assert proc.returncode != 0, "the child must actually crash"
+    # 128 + SIGSEGV: the child reached the segfault and faulthandler handed it
+    # on. POSIX only: the skipif above keeps this test off Windows, where an
+    # access violation exits 0xC0000005 and the Python handler never runs.
+    assert proc.returncode == 128 + signal.SIGSEGV, (proc.returncode, proc.stderr)
     log_dir = Path(proc.stdout.strip().splitlines()[0])
     assert str(log_dir).startswith(str(tmp_path)), log_dir
 
