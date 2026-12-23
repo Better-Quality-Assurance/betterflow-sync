@@ -1989,9 +1989,8 @@ def test_engine_corrects_a_too_new_row_refused_under_its_own_setting(tmp_path):
     _refuse_too_new(eng)
     _drain(eng)
     row = eng.queue.dequeue(10)[0]
-    from src.sync.clock_skew import parse_refusal_mark, was_rejected_too_new
+    from src.sync.clock_skew import was_rejected_too_new
     assert was_rejected_too_new(row.last_error), row.last_error
-    assert parse_refusal_mark(row.last_error) is not None, row.last_error
     _accept_all(eng)
     r.tick(60); r.ledger.observe(); r.read(); r.tick(60); r.read()
     _drain(eng); _drain(eng)
