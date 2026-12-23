@@ -142,7 +142,18 @@ def test_tray_menu_shows_the_clock_row_only_while_wrong():
     tray.model = TrayModel()
 
     def labels():
-        return [str(getattr(i, "text", "")) for i in tray._create_menu().items]
+        # pystray binds a display backend at import time and has none on a
+        # headless Linux runner (Item is None there), so record what the REAL
+        # menu build hands to Item instead of reading pystray's objects.
+        seen = []
+
+        def record(label, *a, **kw):
+            seen.append(str(label))
+            return MagicMock()
+
+        with patch("src.ui.tray.pystray"), patch("src.ui.tray.Item", side_effect=record):
+            tray._create_menu()
+        return seen
 
     with patch.object(TrayIcon, "_get_status_text", return_value="ok"):
         assert not any("Computer clock" in t for t in labels())
@@ -1253,7 +1264,10 @@ def test_the_drain_evicts_with_the_clock_decision_of_the_send_path():
             return real(**kw)
 
         engine.queue.evict_unstorable = spy
-        _drain(engine)
+        try:
+            _drain(engine)
+        finally:
+            engine.queue.close()  # Windows cannot delete an open sqlite file
     assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
 
 
@@ -1317,9 +1331,12 @@ def test_a_stuck_head_batch_of_correctable_rows_is_not_shed_as_unstorable():
     with tempfile.TemporaryDirectory() as d:
         engine = _engine(Path(d))
         engine._clock = r.ledger
-        assert engine._batch_has_storable_activity([ev], now=_now(r)) is True
-        assert engine._batch_has_storable_activity(
-            [dict(ev, bucket_id="")], now=_now(r)) is False
+        try:
+            assert engine._batch_has_storable_activity([ev], now=_now(r)) is True
+            assert engine._batch_has_storable_activity(
+                [dict(ev, bucket_id="")], now=_now(r)) is False
+        finally:
+            engine.queue.close()  # Windows cannot delete an open sqlite file
 
 
 def test_the_drop_report_does_not_count_a_correctable_row_as_unstorable():
@@ -1365,7 +1382,10 @@ def test_the_drop_report_in_the_drain_uses_the_engines_clock_decision():
             return real(*a, **kw)
 
         engine.queue.failed_event_summary = spy
-        _drain(engine)
+        try:
+            _drain(engine)
+        finally:
+            engine.queue.close()  # Windows cannot delete an open sqlite file
     assert seen.get("clock_guard") == engine._clock_decision_for_row, seen
 
 
