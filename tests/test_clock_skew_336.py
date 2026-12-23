@@ -1775,3 +1775,91 @@ def test_replay_still_marks_an_old_row_terminal_on_a_pass_verdict():
         _dead_letter_one(q, old, "boom")
         q.requeue_storable_dead_letter(min_dead_age_seconds=0, clock_guard=guard)
         assert [t for t, _ in _terminal(q)] == [1], guard
+
+
+# -- round 4, finding D: "now" is the corrected time at every age cutoff -----
+
+
+def _queued_then_clock_set_ahead(confirm: bool):
+    """Clock right; an event is recorded; two days pass; the clock is set 8
+    days AHEAD (device 20's state). With ``confirm`` the new setting is read
+    twice, else not at all yet."""
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    ev = r.ev("pre", r.wall[0] - 20)          # recorded under the right clock
+    for _ in range(48):                        # 2 days, no heartbeat
+        r.tick(3600); r.ledger.observe()
+    r.wall[0] += 8 * _DAY; r.mono[0] += 30; r.ledger.observe(); r.off = -8 * _DAY
+    if confirm:
+        r.tick(30); r.read(); r.tick(30); r.read()
+    return r, ev
+
+
+def test_clock_now_ahead_send_path_and_eviction_agree():
+    """Reviewer D. The send path PASSes the 2-day-old row; eviction judged
+    its age against the skewed local now (10 days later) and evicted it as
+    a benign flush (real_loss 0). Was: evicted, count 1."""
+    r, ev = _queued_then_clock_set_ahead(confirm=True)
+    assert r.ledger.decide(ev).verdict.sends
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    out = q.evict_unstorable(now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
+    assert out["count"] == 0, out
+    assert q.size() == 1
+
+
+def test_clock_now_ahead_a_dropped_row_is_counted_as_real_loss():
+    """The same row reaching the retry ceiling is real activity, not a
+    benign stale flush."""
+    r, ev = _queued_then_clock_set_ahead(confirm=True)
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    q.enqueue([ev])
+    ids = [x.id for x in q.dequeue(batch_size=10)]
+    for _ in range(5):
+        q.increment_retry(ids, "boom")
+    out = q.failed_event_summary(
+        now=_now(r), clock_guard=lambda e, err: r.ledger.decide(e))
+    assert out["real_loss_count"] == 1 and out["unstorable_count"] == 0, out
+
+
+def test_replay_does_not_terminal_on_age_while_the_current_clock_is_unconfirmed():
+    """The agent restarts on a clock set 20 days ahead while it was off and
+    has no reading yet: "now" is unknown, so a 5-day-old row is not marked
+    terminal for a 25-day recorded age. Once the reading confirms the clock,
+    the row is replayed."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    ev = r.ev("five-days", r.wall[0] - 20)
+    r.tick(5 * _DAY)
+    r.ledger.observe(); r.read(); r.tick(30); r.read()
+    payload = r.saved["p"]
+    r.wall[0] += 20 * _DAY; r.mono[0] = 50.0; r.cont[0] = 50.0; r.off = -20 * _DAY
+    r.new_ledger(payload)
+    r.ledger.observe()
+    q = OfflineQueue(db_path=Path(tempfile.mkdtemp()) / "q.db", max_size=100)
+    _dead_letter_one(q, ev, "boom")
+    q.requeue_storable_dead_letter(
+        now=_now(r), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e))
+    assert [t for t, _ in _terminal(q)] == [0], "marked terminal against an unconfirmed clock"
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(ev).verdict is Verdict.PASS
+    q.requeue_storable_dead_letter(
+        now=_now(r), min_dead_age_seconds=0,
+        clock_guard=lambda e, err: r.ledger.decide(e))
+    assert _terminal(q) == [] and q.size() == 1
+
+
+def test_now_correction_is_none_until_confirmed_and_zero_on_a_right_clock():
+    """The ledger's "now" correction: none (unknown) while the current
+    setting is unconfirmed, the measured skew once confirmed, and exactly 0
+    on a right clock, so every cutoff there is the pre-#336 one."""
+    r = _Rig()
+    r.ledger.observe(); r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(r.ev("x", r.wall[0] - 10)).now_offset == 0.0
+    r, ev = _queued_then_clock_set_ahead(confirm=False)
+    assert r.ledger.decide(ev).now_offset is None
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert abs(r.ledger.decide(ev).now_offset + 8 * _DAY) < 1

@@ -52,7 +52,7 @@ import logging
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Callable, Optional
@@ -205,6 +205,12 @@ class ClockDecision:
     verdict: Verdict
     offset: float = 0.0
     reason: str = ""
+    #: What to add to this computer's "now" to get the real time: the
+    #: confirmed skew of the CURRENT clock setting, 0.0 when it is right (or
+    #: cannot be measured: as before #336), None while it is still being
+    #: confirmed. THE one corrected "now": every age cutoff the queue takes
+    #: is shifted by it, and None means no irreversible step on age.
+    now_offset: Optional[float] = 0.0
 
 
 @dataclass
@@ -818,6 +824,25 @@ class ClockLedger:
         never drops it silently. A row the server itself refused as
         ``too_new`` is still never sent unattributed.
         """
+        with self._lock:
+            return replace(
+                self._decide_locked(event, prior_too_new),
+                now_offset=self._now_offset_locked(),
+            )
+
+    def _now_offset_locked(self) -> Optional[float]:
+        """``ClockDecision.now_offset``: the real time is this computer's
+        "now" plus this, or None while the current setting is unconfirmed."""
+        seg = self._open
+        if seg is None:
+            return None if self._evidence_locked(self._wall()) else 0.0
+        if seg.stable:
+            return seg.offset if is_skewed_offset(seg.offset) else 0.0
+        if seg.unmeasurable:
+            return 0.0
+        return None
+
+    def _decide_locked(self, event: object, prior_too_new: bool) -> ClockDecision:
         if not isinstance(event, dict):
             return ClockDecision(Verdict.PASS)
         start = _parse_ts(event.get("timestamp"))
@@ -825,123 +850,122 @@ class ClockLedger:
             # Unreadable timestamps are the queue's business (is_event_storable).
             return ClockDecision(Verdict.PASS)
         end = start + _duration(event)
-        with self._lock:
-            w = self._wall()
-            open_seg = self._open
-            suspect = prior_too_new or self._evidence_locked(w)
-            # What the clock reads against real time NOW, only once trusted:
-            # judging "dated in the future" (a terminal HOLD) against an
-            # unconfirmed clock would hold good events right after someone
-            # sets the clock, so those cases wait instead.
-            cur_ok = open_seg is not None and open_seg.stable
-            now_offset = open_seg.offset if cur_ok else None
-            waiting = open_seg is not None and not cur_ok and not open_seg.unmeasurable
+        w = self._wall()
+        open_seg = self._open
+        suspect = prior_too_new or self._evidence_locked(w)
+        # What the clock reads against real time NOW, only once trusted:
+        # judging "dated in the future" (a terminal HOLD) against an
+        # unconfirmed clock would hold good events right after someone
+        # sets the clock, so those cases wait instead.
+        cur_ok = open_seg is not None and open_seg.stable
+        now_offset = open_seg.offset if cur_ok else None
+        waiting = open_seg is not None and not cur_ok and not open_seg.unmeasurable
 
-            def wait_or(verdict: ClockDecision, why: str) -> ClockDecision:
-                if waiting:
-                    return ClockDecision(Verdict.DEFER, reason=why)
-                return verdict
+        def wait_or(verdict: ClockDecision, why: str) -> ClockDecision:
+            if waiting:
+                return ClockDecision(Verdict.DEFER, reason=why)
+            return verdict
 
-            if waiting and (
-                open_seg.after_step or suspect or is_skewed_offset(open_seg.offset)
-            ):
-                # The clock just changed, or is (or recently was) wrong, and
-                # this run has not confirmed it yet.
+        if waiting and (
+            open_seg.after_step or suspect or is_skewed_offset(open_seg.offset)
+        ):
+            # The clock just changed, or is (or recently was) wrong, and
+            # this run has not confirmed it yet.
+            return ClockDecision(
+                Verdict.DEFER, reason="checking the computer clock first"
+            )
+
+        candidates = [s for s in self._segments if s.covers(start, end, w)]
+        if len(candidates) == 1:
+            owner: Optional[_Segment] = candidates[0]
+            if self._later_setting_could_own_locked(owner, start):
+                # Two clock settings fit and they disagree on the true
+                # time: held, never corrected by the wrong one.
+                why = "the computer clock was changed while the agent was not running"
+                return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
+        elif not candidates:
+            owner = self._gap_owner_locked(start)
+        else:
+            owner = None
+
+        if owner is not None and owner.stable and prior_too_new:
+            # The server found this row dated in the future when it was
+            # sent. A right clock cannot have recorded it, and a wrong one
+            # explains it only by an offset at least as large as the
+            # row's lead over the server AT THE REFUSAL, which is not
+            # stored: a row refused under +8 days lands inside a +3 day
+            # segment's wall range once that clock passes its timestamp,
+            # and "correcting" it by -3 days still misdates it by 5. A
+            # segment covering it in wall time is therefore not evidence
+            # of its true time: held, never sent.
+            why = "rejected by the server as dated in the future"
+            return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
+
+        if owner is not None and owner.stable:
+            offset = owner.offset if is_skewed_offset(owner.offset) else 0.0
+            true_start = start + offset
+            if now_offset is not None:
+                if true_start > w + now_offset + SKEW_TOLERANCE_SECONDS:
+                    return ClockDecision(
+                        Verdict.HOLD,
+                        reason="dated in the future even after clock correction",
+                    )
+            elif true_start > w + SKEW_TOLERANCE_SECONDS and waiting:
                 return ClockDecision(
-                    Verdict.DEFER, reason="checking the computer clock first"
+                    Verdict.DEFER, reason="dated ahead of this computer's clock"
                 )
-
-            candidates = [s for s in self._segments if s.covers(start, end, w)]
-            if len(candidates) == 1:
-                owner: Optional[_Segment] = candidates[0]
-                if self._later_setting_could_own_locked(owner, start):
-                    # Two clock settings fit and they disagree on the true
-                    # time: held, never corrected by the wrong one.
-                    why = "the computer clock was changed while the agent was not running"
-                    return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
-            elif not candidates:
-                owner = self._gap_owner_locked(start)
-            else:
-                owner = None
-
-            if owner is not None and owner.stable and prior_too_new:
-                # The server found this row dated in the future when it was
-                # sent. A right clock cannot have recorded it, and a wrong one
-                # explains it only by an offset at least as large as the
-                # row's lead over the server AT THE REFUSAL, which is not
-                # stored: a row refused under +8 days lands inside a +3 day
-                # segment's wall range once that clock passes its timestamp,
-                # and "correcting" it by -3 days still misdates it by 5. A
-                # segment covering it in wall time is therefore not evidence
-                # of its true time: held, never sent.
-                why = "rejected by the server as dated in the future"
-                return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
-
-            if owner is not None and owner.stable:
-                offset = owner.offset if is_skewed_offset(owner.offset) else 0.0
-                true_start = start + offset
-                if now_offset is not None:
-                    if true_start > w + now_offset + SKEW_TOLERANCE_SECONDS:
-                        return ClockDecision(
-                            Verdict.HOLD,
-                            reason="dated in the future even after clock correction",
-                        )
-                elif true_start > w + SKEW_TOLERANCE_SECONDS and waiting:
-                    return ClockDecision(
-                        Verdict.DEFER, reason="dated ahead of this computer's clock"
-                    )
-                if offset:
-                    return ClockDecision(Verdict.CORRECT, offset=offset)
-                return ClockDecision(Verdict.PASS)
-
-            if (
-                owner is open_seg
-                and open_seg is not None
-                and open_seg.unmeasurable
-                and not prior_too_new
-            ):
-                # Recorded under a setting the heartbeat cannot measure: as
-                # before #336 (the bound on waiting), whatever happened before.
-                suspect = False
-            if (
-                suspect
-                and owner is not None
-                and not prior_too_new
-                and self._unmeasured_among_healthy_neighbours_locked(owner)
-            ):
-                # An unmeasured CLOSED segment (a run that restarted offline,
-                # then ended at a lid close) is held only on real evidence
-                # that THIS stretch ran under a wrong clock. Skew somewhere
-                # else on the device in the last 8 days is not that evidence:
-                # the nearest measured segments on both sides read right, so
-                # it is handled as it would be on a device with no history
-                # (sent as recorded). A skewed neighbour, a neighbour that
-                # was never measured, or a server "too_new" refusal keeps the
-                # hold or wait.
-                suspect = False
-            if suspect:
-                if owner is not None:
-                    why = "recorded while the computer clock was never confirmed"
-                elif len(candidates) > 1:
-                    why = "the computer clock was changed during this span"
-                elif prior_too_new:
-                    why = "rejected by the server as dated in the future"
-                else:
-                    why = "recorded before the computer clock could be checked"
-                return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
-
-            # No sign of a wrong clock: send as recorded, unless it is dated
-            # in the future, which a correct clock cannot record.
-            if now_offset is None:
-                if start > w + SKEW_TOLERANCE_SECONDS and waiting:
-                    return ClockDecision(
-                        Verdict.DEFER,
-                        reason="dated ahead of this computer's clock; checking the time first",
-                    )
-                return ClockDecision(Verdict.PASS)
-            if start > w + now_offset + SKEW_TOLERANCE_SECONDS:
-                return ClockDecision(Verdict.HOLD, reason="dated in the future")
+            if offset:
+                return ClockDecision(Verdict.CORRECT, offset=offset)
             return ClockDecision(Verdict.PASS)
+
+        if (
+            owner is open_seg
+            and open_seg is not None
+            and open_seg.unmeasurable
+            and not prior_too_new
+        ):
+            # Recorded under a setting the heartbeat cannot measure: as
+            # before #336 (the bound on waiting), whatever happened before.
+            suspect = False
+        if (
+            suspect
+            and owner is not None
+            and not prior_too_new
+            and self._unmeasured_among_healthy_neighbours_locked(owner)
+        ):
+            # An unmeasured CLOSED segment (a run that restarted offline,
+            # then ended at a lid close) is held only on real evidence
+            # that THIS stretch ran under a wrong clock. Skew somewhere
+            # else on the device in the last 8 days is not that evidence:
+            # the nearest measured segments on both sides read right, so
+            # it is handled as it would be on a device with no history
+            # (sent as recorded). A skewed neighbour, a neighbour that
+            # was never measured, or a server "too_new" refusal keeps the
+            # hold or wait.
+            suspect = False
+        if suspect:
+            if owner is not None:
+                why = "recorded while the computer clock was never confirmed"
+            elif len(candidates) > 1:
+                why = "the computer clock was changed during this span"
+            elif prior_too_new:
+                why = "rejected by the server as dated in the future"
+            else:
+                why = "recorded before the computer clock could be checked"
+            return wait_or(ClockDecision(Verdict.HOLD, reason=why), why)
+
+        # No sign of a wrong clock: send as recorded, unless it is dated
+        # in the future, which a correct clock cannot record.
+        if now_offset is None:
+            if start > w + SKEW_TOLERANCE_SECONDS and waiting:
+                return ClockDecision(
+                    Verdict.DEFER,
+                    reason="dated ahead of this computer's clock; checking the time first",
+                )
+            return ClockDecision(Verdict.PASS)
+        if start > w + now_offset + SKEW_TOLERANCE_SECONDS:
+            return ClockDecision(Verdict.HOLD, reason="dated in the future")
+        return ClockDecision(Verdict.PASS)
 
 
 def corrected_copy(event: dict, offset: float) -> dict:

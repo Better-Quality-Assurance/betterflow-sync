@@ -206,7 +206,13 @@ class ClockJudgement(NamedTuple):
     #: as recorded, which is fine for a REVERSIBLE step (eviction moves the
     #: row to the dead-letter table, where the replay finds it again) and
     #: wrong for an IRREVERSIBLE one: the next heartbeat may well correct it.
+    #: Also False while the CURRENT clock setting is unconfirmed (the
+    #: decision's ``now_offset`` is None): "now" itself is then unknown.
     settled: bool = True
+    #: The ledger's correction of "now" (``ClockDecision.now_offset``), to be
+    #: added to every OTHER local-clock age cutoff the caller takes for this
+    #: row, so all of them judge age against the same corrected time.
+    now_shift: timedelta = timedelta(0)
 
 
 def storable_after_clock_correction(
@@ -225,10 +231,18 @@ def storable_after_clock_correction(
 
     ONE rule, not a second copy: the row is put to the same ``clock_guard``
     (``SyncEngine._clock_decision_for_row``) the send path and the dead-letter
-    replay use. Only a CORRECT verdict changes the answer; any other verdict,
-    or no guard, keeps the as-recorded judgement (a row the ledger cannot
-    place is evicted exactly as before). Asked only when the as-recorded
-    check fails, so a storable row never costs a ledger lookup.
+    replay use. A CORRECT verdict moves the row's time; any other verdict, or
+    no guard, keeps the recorded time (a row the ledger cannot place is
+    evicted exactly as before). Asked only when the as-recorded check fails,
+    so a storable row never costs a ledger lookup.
+
+    "Now" is the corrected time too (``ClockDecision.now_offset``): a clock
+    set 8 days AHEAD makes a 2-day-old row look 10 days old against the local
+    clock, while the send path, judging against real time, sends it. The
+    cutoff is shifted by the same correction decide() uses, so the two agree.
+    Only in that direction: a clock BEHIND makes rows look younger, which
+    passes the as-recorded check and costs at most a reversible delay (the
+    server answers ``too_old``), never an eviction or a terminal mark.
 
     Returns a ``ClockJudgement``: ``(storable, event_as_judged, settled)``;
     ``event_as_judged`` is the corrected copy when a correction applied, else
@@ -241,10 +255,16 @@ def storable_after_clock_correction(
     if clock_guard is None or not isinstance(ev, dict):
         return ClockJudgement(False, ev)
     decision = clock_guard(ev, last_error)
-    if decision.verdict is not Verdict.CORRECT:
-        return ClockJudgement(False, ev, settled=decision.verdict is not Verdict.DEFER)
-    corrected = corrected_copy(ev, decision.offset)
-    return ClockJudgement(is_event_storable(corrected, stale_cutoff=stale_cutoff), corrected)
+    now_offset = decision.now_offset
+    settled = decision.verdict is not Verdict.DEFER and now_offset is not None
+    now_shift = timedelta(seconds=now_offset or 0.0)
+    judged = ev
+    if decision.verdict is Verdict.CORRECT:
+        judged = corrected_copy(ev, decision.offset)
+    return ClockJudgement(
+        is_event_storable(judged, stale_cutoff=stale_cutoff + now_shift),
+        judged, settled, now_shift,
+    )
 
 
 def normalized_project_id(value: object) -> Optional[int]:
@@ -1385,7 +1405,7 @@ class OfflineQueue:
                 # 7-day-old row at the queue head would poison every batch it
                 # rides in. Like every dead-letter row, it does not survive a
                 # sign-in to a DIFFERENT account (bind_account discards them).
-                storable, judged, _settled = storable_after_clock_correction(
+                storable, judged, _settled, now_shift = storable_after_clock_correction(
                     ev, row_error, stale_cutoff=stale_cutoff,
                     clock_guard=clock_guard,
                 )
@@ -1408,7 +1428,9 @@ class OfflineQueue:
                 # for size — e.g. a >24h private_time span whose loss overbills the
                 # window via trailing-grace — so surface it as loss (warning),
                 # never a quiet "benign flush" info log.
-                if bool(bucket_id) and _timestamp_within(judged_ts, stale_cutoff):
+                if bool(bucket_id) and _timestamp_within(
+                    judged_ts, stale_cutoff + now_shift
+                ):
                     real_loss += 1
                 else:
                     unstorable += 1
@@ -1858,16 +1880,17 @@ class OfflineQueue:
                     # healthy neighbours to the drop ceiling; the re-eviction
                     # restamped ``dropped_at``, restarting the cooldown, so the
                     # loop repeated every 30 min for the full retention window.
-                    storable, judged, settled = storable_after_clock_correction(
+                    storable, judged, settled, now_shift = storable_after_clock_correction(
                         ev, row[4], stale_cutoff=stale_cutoff,
                         clock_guard=clock_guard,
                     )
                     if not storable and not settled:
-                        # The clock ledger cannot place this row yet (DEFER):
-                        # its recorded age may be the age of a wrong clock,
-                        # and the next heartbeat may correct it. A terminal
-                        # mark is irreversible, so the row waits for a later
-                        # cycle instead.
+                        # The clock ledger cannot place this row yet (DEFER),
+                        # or cannot tell what time it is now (the current
+                        # setting is unconfirmed): its recorded age may be
+                        # the age of a wrong clock, and the next heartbeat
+                        # may correct it. A terminal mark is irreversible,
+                        # so the row waits for a later cycle instead.
                         continue
                     if not storable:
                         # Mark - never delete - a row the server can never
@@ -1894,7 +1917,7 @@ class OfflineQueue:
                         # shrink the window for a SKIP (reversible), and must
                         # not thereby widen a durable mark.
                         if is_permanently_unstorable(
-                            judged, terminal_cutoff=terminal_cutoff
+                            judged, terminal_cutoff=terminal_cutoff + now_shift
                         ):
                             terminal_ids.append(dead_id)
                         continue
