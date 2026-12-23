@@ -2109,3 +2109,33 @@ def test_engine_marks_a_too_new_row_in_a_partially_accepted_batch(tmp_path):
     assert [x.event_data["id"] for x in rows] == ["refused"]
     assert was_rejected_too_new(rows[0].last_error), rows[0].last_error
     assert parse_refusal_mark(rows[0].last_error) is not None, rows[0].last_error
+
+
+def test_a_refusal_mark_naming_another_setting_does_not_explain_the_refusal():
+    """The mark names a segment start the owner does not have (a setting
+    since merged away, or any other one): held, even though the owner's
+    offset alone would fit."""
+    from src.sync.clock_skew import RefusalMark, Verdict
+
+    r = _Rig()
+    ev, at, mark = _refused_under_the_current_unmeasured_setting(r, via_bound=False)
+    r.tick(60); r.ledger.observe(); r.read(); r.tick(60); r.read()
+    other = RefusalMark(mark.segment_start - 1000.0, mark.wall)
+    assert r.ledger.decide(ev, prior_too_new=True, refused_under=other).verdict is Verdict.HOLD
+    assert r.ledger.decide(ev, prior_too_new=True, refused_under=mark).verdict is Verdict.CORRECT
+
+
+def test_a_refusal_the_owners_offset_cannot_explain_is_held():
+    """Same setting, row recorded before the refusal, but the setting is
+    right: sent as recorded the server would have accepted it, so the
+    refusal says something else is wrong. Held, not passed."""
+    from src.sync.clock_skew import Verdict
+
+    r = _Rig()
+    r.ledger.observe(); r.tick(30)
+    ev = r.ev("past", r.wall[0] - 10, 5)
+    mark = r.ledger.refusal_mark()
+    assert mark is not None
+    r.tick(30); r.read(); r.tick(30); r.read()
+    assert r.ledger.decide(ev, prior_too_new=True, refused_under=mark).verdict is Verdict.HOLD
+    assert r.ledger.decide(ev).verdict is Verdict.PASS   # control: no refusal
