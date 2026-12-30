@@ -20,6 +20,7 @@ every installed agent.
 import base64
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -93,6 +94,22 @@ def sign_file(artifact: Path, version: str, private_key_b64: str) -> Path:
         )
     )
     return out
+
+
+def selftest() -> None:
+    """Sign and verify a throwaway file. Raises if this build cannot verify.
+
+    CI runs the FROZEN app with --selftest-update-signing on every platform: a
+    bundle missing libsodium would refuse every update it is ever offered, and
+    could not be repaired by one.
+    """
+    private_key = base64.b64encode(bytes(SigningKey.generate())).decode()
+    with tempfile.TemporaryDirectory() as tmp:
+        artifact = Path(tmp) / "selftest.bin"
+        artifact.write_bytes(b"selftest")
+        sign_file(artifact, "0.0.0", private_key)
+        if verify_file(artifact, [public_key_for(private_key)]) != "0.0.0":
+            raise UpdateSignatureError("selftest returned the wrong version")
 
 
 def verify_file(artifact: Path, trusted_keys: Optional[Iterable[str]] = None) -> str:

@@ -182,12 +182,13 @@ git commit -am "chore(release): 1.5.X"
 git tag v1.5.X
 git push --tags
 
-# 4. Create GitHub Release with both DMGs
-gh release create v1.5.X \
-    dist/BetterFlow-macOS-arm64.dmg \
-    dist/BetterFlow-macOS-x86_64.dmg \
-    --notes-from-tag
+# 4. Nothing. The tag starts the release job, which builds, signs and attaches
+#    every asset and its .sig.
 ```
+
+Do **not** create a release or upload assets by hand. The agent refuses any
+update without a valid `<asset>.sig`, and only the release job can produce one
+(see `src/update_signing.py`).
 
 ## MDM installer package (`make pkg`)
 

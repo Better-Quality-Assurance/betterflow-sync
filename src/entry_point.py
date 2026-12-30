@@ -71,6 +71,14 @@ else:
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
 
+# Build check, not a user feature: prove this bundle can verify an update
+# signature, then exit. An exception exits non-zero.
+if __name__ == "__main__" and "--selftest-update-signing" in sys.argv[1:]:
+    import update_signing
+
+    update_signing.selftest()
+    sys.exit(0)
+
 # Re-point faulthandler from stderr to a file in the log dir. On a windowed
 # Windows build stderr is the null device (see _ensure_std_streams), so the
 # enable() above writes every native crash to nowhere: the agent just vanishes
