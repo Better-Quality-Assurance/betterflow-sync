@@ -19,7 +19,25 @@ from src import __version__, update_signing  # noqa: E402
 SECRET_NAME = "BETTERFLOW_UPDATE_SIGNING_KEY"
 
 
+def _check_tag_matches_version() -> None:
+    """On a tag build the tag must name the version built into the app.
+
+    A tag ahead of __version__ is offered as an update, installs the same
+    version, and is offered again: a reinstall loop. A -beta.N / -rc.N suffix is
+    allowed; the update check ignores it.
+    """
+    ref = os.environ.get("GITHUB_REF", "")
+    if not ref.startswith("refs/tags/"):
+        return  # a local run, e.g. the break-glass procedure
+    tag = ref.removeprefix("refs/tags/")
+    if tag.split("-")[0] != f"v{__version__}":
+        raise SystemExit(
+            f"::error::tag {tag} does not match __version__ {__version__} in src/__init__.py"
+        )
+
+
 def _sign(assets: list[Path]) -> None:
+    _check_tag_matches_version()
     private_key = os.environ.get(SECRET_NAME, "").strip()
     if not private_key:
         raise SystemExit(f"::error::{SECRET_NAME} is not set - refusing to release unsigned assets")

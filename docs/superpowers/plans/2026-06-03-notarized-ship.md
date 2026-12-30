@@ -870,6 +870,8 @@ git push --tags
 
 - [ ] **Step 9.4: Create the GitHub Release with both DMGs**
 
+> Superseded: releases come from the tag workflow only (see docs/SIGNING.md). Do not run `gh release create`.
+
 ```bash
 gh release create v1.5.26 \
     dist/BetterFlow-macOS-arm64.dmg \
@@ -957,6 +959,8 @@ Should print an empty (or populated) history table, NOT a missing-keychain-item 
 ## Releasing
 
 Once setup is done, the release pipeline is:
+
+> Superseded: releases come from the tag workflow only (see docs/SIGNING.md). Do not run `gh release create`.
 
 ```bash
 # 1. Bump version
