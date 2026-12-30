@@ -321,7 +321,7 @@ def test_the_bundle_selftest_entry_point_exits_zero():
 # -- the release job's signer --------------------------------------------------
 
 
-def _run_signer(args, private_key=None, trusted=None):
+def _run_signer(args, private_key=None, trusted=None, ref=None):
     """The real script, in a child, with the key list it would read swapped."""
     code = (
         "import sys, json, runpy; sys.path.insert(0, sys.argv[1]);"
@@ -332,7 +332,10 @@ def _run_signer(args, private_key=None, trusted=None):
         "script = sys.argv[3]; sys.argv = sys.argv[3:];"
         "runpy.run_path(script, run_name='__main__')"
     )
-    env = {k: v for k, v in os.environ.items() if k != "BETTERFLOW_UPDATE_SIGNING_KEY"}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("BETTERFLOW_UPDATE_SIGNING_KEY", "GITHUB_REF")}
+    if ref is not None:
+        env["GITHUB_REF"] = ref
     if private_key is not None:
         env["BETTERFLOW_UPDATE_SIGNING_KEY"] = private_key
     return subprocess.run(
@@ -390,6 +393,37 @@ def test_signer_fails_rather_than_releasing(case, asset):
         assert key not in result.stdout + result.stderr
 
 
+def test_the_backup_key_alone_can_sign_a_release_both_keys_trust(asset):
+    main_key, backup_key = _new_private_key(), _new_private_key()
+    trusted = [update_signing.public_key_for(k) for k in (main_key, backup_key)]
+
+    signed = _run_signer([asset], private_key=backup_key, trusted=trusted)
+
+    assert signed.returncode == 0, signed.stderr
+    assert update_signing.verify_file(asset, trusted) == __version__
+
+
+@pytest.mark.parametrize("tag, allowed", [
+    (f"v{__version__}", True),
+    (f"v{__version__}-beta.2", True),
+    (f"v{__version__}-rc.1", True),
+    ("v999.0.0", False),
+    ("v999.0.0-beta.1", False),
+    (f"v{__version__}.1", False),
+    (__version__, False),
+])
+def test_signer_refuses_a_tag_that_is_not_the_built_version(tag, allowed, asset):
+    key = _new_private_key()
+
+    result = _run_signer(
+        [asset], private_key=key, trusted=[update_signing.public_key_for(key)],
+        ref=f"refs/tags/{tag}",
+    )
+
+    assert (result.returncode == 0) is allowed, result.stderr
+    assert update_signing.signature_path(asset).exists() is allowed
+
+
 # -- the key generator (never run for real) ------------------------------------
 
 
@@ -399,11 +433,13 @@ def _load_key_script():
     return runpy.run_path(str(ROOT / "scripts" / "make_update_signing_key.py"))
 
 
-def _fake_gh(monkeypatch, module, existing=(), list_rc=0, set_rc=0):
+def _fake_gh(monkeypatch, module, existing=(), env_rc=0, list_rc=0, set_rc=0):
     calls = []
 
     def run(cmd, **kwargs):
         calls.append((cmd, kwargs.get("input")))
+        if cmd[1] == "api":
+            return SimpleNamespace(returncode=env_rc, stderr="HTTP 404", stdout="{}")
         if cmd[2] == "list":
             return SimpleNamespace(
                 returncode=list_rc, stderr="nope",
@@ -415,20 +451,32 @@ def _fake_gh(monkeypatch, module, existing=(), list_rc=0, set_rc=0):
     return calls
 
 
-def test_key_script_sends_the_private_key_to_gh_and_prints_only_the_public_one(
-    monkeypatch, capsys
-):
+def test_key_script_stores_the_main_key_in_the_release_environment(monkeypatch, capsys):
     module = _load_key_script()
     calls = _fake_gh(monkeypatch, module)
 
     module["main"]([])
 
-    set_cmd, private_key = calls[-1]
-    assert set_cmd[:4] == ["gh", "secret", "set", "BETTERFLOW_UPDATE_SIGNING_KEY"]
-    assert private_key not in " ".join(set_cmd)
+    environment, listing, setting = (cmd for cmd, _ in calls)
+    assert environment[:2] == ["gh", "api"] and environment[2].endswith("/environments/release")
+    for cmd in (listing, setting):
+        assert cmd[cmd.index("--env") + 1] == "release", cmd
+    assert setting[:4] == ["gh", "secret", "set", "BETTERFLOW_UPDATE_SIGNING_KEY"]
+    private_key = calls[-1][1]
+    assert private_key not in " ".join(setting)
     out = capsys.readouterr()
     assert private_key not in out.out + out.err
     assert out.out.strip().splitlines()[-1] == update_signing.public_key_for(private_key)
+
+
+def test_key_script_refuses_without_the_release_environment(monkeypatch):
+    module = _load_key_script()
+    calls = _fake_gh(monkeypatch, module, env_rc=1)
+
+    with pytest.raises(SystemExit, match="'release' environment does not exist"):
+        module["main"]([])
+
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("gh", [
@@ -442,7 +490,7 @@ def test_key_script_never_overwrites_a_key_it_cannot_rule_out(gh, monkeypatch):
     with pytest.raises(SystemExit):
         module["main"]([])
 
-    assert [cmd[2] for cmd, _ in calls] == ["list"]
+    assert not any("set" in cmd for cmd, _ in calls)
 
 
 def test_key_script_prints_no_public_key_when_gh_did_not_store_it(monkeypatch, capsys):
@@ -453,6 +501,47 @@ def test_key_script_prints_no_public_key_when_gh_did_not_store_it(monkeypatch, c
         module["main"]([])
 
     assert capsys.readouterr().out == ""
+
+
+def test_backup_prints_a_keypair_once_and_touches_nothing(monkeypatch, capsys, tmp_path):
+    module = _load_key_script()
+    calls = _fake_gh(monkeypatch, module)
+    monkeypatch.setattr(module["sys"].stdout, "isatty", lambda: True)
+    monkeypatch.chdir(tmp_path)
+
+    module["main"](["--backup"])
+
+    out = capsys.readouterr().out
+    assert "password manager" in out and "will not be shown again" in out
+    private_key, public_key = [
+        line for line in out.splitlines() if len(line) == 44 and line.endswith("=")
+    ]
+    assert update_signing.public_key_for(private_key) == public_key
+    assert out.count(private_key) == 1
+    assert calls == []
+    assert list(tmp_path.rglob("*.*")) == []
+
+
+def test_backup_refuses_to_print_into_a_pipe_or_file(monkeypatch, capsys):
+    module = _load_key_script()
+    calls = _fake_gh(monkeypatch, module)
+    monkeypatch.setattr(module["sys"].stdout, "isatty", lambda: False)
+
+    with pytest.raises(SystemExit):
+        module["main"](["--backup"])
+
+    assert capsys.readouterr().out == ""
+    assert calls == []
+
+
+def test_a_misspelt_flag_does_not_write_the_main_secret(monkeypatch):
+    module = _load_key_script()
+    calls = _fake_gh(monkeypatch, module)
+
+    with pytest.raises(SystemExit):
+        module["main"](["--bakcup"])
+
+    assert calls == []
 
 
 # -- the workflow that must run all of it --------------------------------------
@@ -488,3 +577,39 @@ def test_release_workflow_signs_verifies_and_cannot_skip_either():
     selftest = _step(build, "Check the bundle can verify update signatures")
     assert '"$APP" --selftest-update-signing' in selftest
     assert "if:" not in selftest and "continue-on-error" not in selftest
+
+
+def test_only_the_approval_gated_release_job_can_read_the_signing_key():
+    readers = []
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
+        job = None
+        in_jobs = False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line and not line[0].isspace() and not line.startswith("#"):
+                in_jobs = line == "jobs:"
+            elif in_jobs and len(line) - len(line.lstrip()) == 2 and line.endswith(":"):
+                job = line.strip()[:-1]
+            if "secrets.BETTERFLOW_UPDATE_SIGNING_KEY" in line or "secrets: inherit" in line:
+                readers.append((path.name, job))
+    assert readers == [("build.yml", "release")]
+
+    workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    release = workflow.split("\n  release:\n")[1]
+    job_keys = release.split("\n    steps:\n")[0]
+    assert "\n    environment: release\n" in "\n" + job_keys + "\n"
+
+
+def test_the_release_job_installs_only_hash_pinned_code_and_keeps_no_token():
+    workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    release = workflow.split("\n  release:\n")[1]
+
+    installs = [line.strip() for line in release.splitlines() if "pip install" in line]
+    assert installs == [
+        "run: pip install --require-hashes --only-binary=:all: -r requirements-release-signing.txt"
+    ]
+    assert "persist-credentials: false" in release.split("Set up Python")[0]
+
+    pins = (ROOT / "requirements-release-signing.txt").read_text(encoding="utf-8")
+    requirements = [line for line in pins.splitlines() if "==" in line]
+    assert any(line.startswith("pynacl==1.6.2 ") for line in requirements)
+    assert pins.count("--hash=sha256:") >= len(requirements)
