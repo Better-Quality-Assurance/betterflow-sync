@@ -72,11 +72,19 @@ else:
         sys.path.insert(0, src_dir)
 
 # Build check, not a user feature: prove this bundle can verify an update
-# signature, then exit. An exception exits non-zero.
+# signature, then exit. Failures are caught and turned into an exit code: an
+# uncaught exception in a windowed build opens a dialog and hangs CI.
 if __name__ == "__main__" and "--selftest-update-signing" in sys.argv[1:]:
-    import update_signing
+    try:
+        import self_updater  # noqa: F401 - the module that does the refusing
+        import update_signing
 
-    update_signing.selftest()
+        update_signing.selftest()
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.exit(1)
     sys.exit(0)
 
 # Re-point faulthandler from stderr to a file in the log dir. On a windowed

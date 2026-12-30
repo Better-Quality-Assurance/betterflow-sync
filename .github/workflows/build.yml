@@ -188,6 +188,7 @@ jobs:
       # (hardened runtime decides which libraries load).
       - name: Check the bundle can verify update signatures
         shell: bash
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
