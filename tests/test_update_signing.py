@@ -311,6 +311,9 @@ def test_the_bundle_selftest_entry_point_exits_zero():
         capture_output=True,
         text=True,
         timeout=60,
+        # The frozen bundle has the ``src`` package importable (build.spec
+        # pathex); a source run needs the repo root for the same thing.
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
     )
     assert result.returncode == 0, result.stderr
 
