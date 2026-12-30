@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+import yaml
 from nacl.signing import SigningKey
 
 import src.self_updater as su
@@ -605,7 +606,7 @@ def test_the_release_job_installs_only_hash_pinned_code_and_keeps_no_token():
 
     installs = [line.strip() for line in release.splitlines() if "pip install" in line]
     assert installs == [
-        "run: pip install --require-hashes --only-binary=:all: -r requirements-release-signing.txt"
+        "pip install --require-hashes --only-binary=:all: -r requirements-release-signing.txt"
     ]
     assert "persist-credentials: false" in release.split("Set up Python")[0]
 
@@ -613,3 +614,8 @@ def test_the_release_job_installs_only_hash_pinned_code_and_keeps_no_token():
     requirements = [line for line in pins.splitlines() if "==" in line]
     assert any(line.startswith("pynacl==1.6.2 ") for line in requirements)
     assert pins.count("--hash=sha256:") >= len(requirements)
+
+
+def test_every_workflow_file_is_valid_yaml():
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
+        assert yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"], path.name

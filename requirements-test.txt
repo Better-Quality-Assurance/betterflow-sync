@@ -18,6 +18,9 @@ pytest>=7.0
 pytest-mock>=3.0
 pytest-cov>=4.0
 responses>=0.23
+# Parses the workflow files: a release workflow that does not load is invisible
+# to a text search and only fails once a tag is pushed.
+pyyaml>=6.0
 
 # Clock travel for tests. Moves time.time(), time.gmtime(), time.localtime()
 # and datetime together at the C level — a hand-rolled patch that freezes only
