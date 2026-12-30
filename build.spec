@@ -242,6 +242,7 @@ hiddenimports = [
     "reminders",
     "notifications",
     "self_updater",
+    "update_signing",  # release signature check; selftested in CI
     "update_checker",
     "system_events",
     "macos_terminate",  # applicationShouldTerminate: hook (#332), imported by ui.tray

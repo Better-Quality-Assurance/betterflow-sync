@@ -3,6 +3,9 @@
 Supports three formats: macOS uses DMG, Windows uses ZIP, Linux uses a single
 .AppImage file replaced in place.
 
+Nothing is installed unless its ``<asset>.sig`` verifies against a key embedded
+in update_signing (all platforms; macOS also checks codesign).
+
 Two delivery paths:
 - apply_update(url): download then apply immediately (manual "Install & Restart"
   and catch-on-launch).
@@ -33,11 +36,14 @@ from urllib.parse import urlparse
 import requests
 
 try:
+    from . import __version__, update_signing
     from .config import Config
     from .sync.http_client import resolve_ca_bundle
     from .update_checker import _version_tuple
 except ImportError:  # PyInstaller bundle (src/ is import root)
+    import update_signing
     from config import Config
+    from src import __version__
     from sync.http_client import resolve_ca_bundle
     from update_checker import _version_tuple
 
@@ -282,6 +288,54 @@ def _download_to_file(
                     on_progress(f"Downloading... {int(downloaded / total * 100)}%")
 
 
+def _download_signature(download_url: str, artifact_dest: Path) -> bool:
+    """Fetch ``<asset>.sig`` to sit beside ``artifact_dest``.
+
+    Called BEFORE the artifact download, so a release with no signature costs a
+    404 rather than a full download.
+    """
+    try:
+        _download_to_file(
+            download_url + update_signing.SIGNATURE_SUFFIX,
+            update_signing.signature_path(artifact_dest),
+        )
+    except Exception as e:
+        logger.error(
+            "Self-update: update refused, no signature could be downloaded for %s "
+            "(keeping the current version): %s",
+            artifact_dest.name,
+            e,
+        )
+        return False
+    return True
+
+
+def _signature_allows_install(artifact_path: Path) -> bool:
+    """True only if the artifact is signed by us AND is not older than we are.
+
+    Fails closed: every error, including one nobody foresaw, is a refusal.
+    """
+    try:
+        signed_version = update_signing.verify_file(artifact_path)
+        if _is_version_downgrade(__version__, signed_version) is not False:
+            logger.error(
+                "Self-update: update refused, signed version %r is a downgrade from "
+                "(or cannot be compared with) the running %r",
+                signed_version,
+                __version__,
+            )
+            return False
+    except Exception as e:
+        logger.error(
+            "Self-update: update refused, signature check failed for %s "
+            "(keeping the current version): %s",
+            artifact_path.name,
+            e,
+        )
+        return False
+    return True
+
+
 def apply_update(
     download_url: str,
     on_progress: Optional[Callable[[str], None]] = None,
@@ -319,6 +373,9 @@ def apply_update(
     try:
         _status("Downloading update...")
         dl_path = tmp_dir / _artifact_filename_from_url(download_url)
+        if not _download_signature(download_url, dl_path):
+            _status("Update refused: release is not signed")
+            return False
         _download_to_file(download_url, dl_path, on_progress)
         return _apply_local_artifact(dl_path, on_progress, on_pre_exit)
     except Exception as e:
@@ -368,6 +425,12 @@ def _apply_local_artifact(
     # atomically, so they aren't affected.
     if sys.platform == "win32" and _running_from_downloads(app_path):
         _warn_downloads_install(app_path, on_progress)
+        return False
+
+    # The one gate both delivery paths (manual and staged) pass through, ahead of
+    # anything that opens, mounts, extracts or moves the artifact.
+    if not _signature_allows_install(artifact_path):
+        _status("Update refused: signature verification failed")
         return False
 
     is_dmg = artifact_path.name.lower().endswith(".dmg")
@@ -899,6 +962,25 @@ def _build_macos_relaunch_script(app_path: str, pid: int, log_path: str) -> str:
     )
 
 
+def _is_version_downgrade(current: str, new: str) -> Optional[bool]:
+    """Is ``new`` older than ``current``? None if they cannot be compared.
+
+    The caller decides what None means.
+    """
+    try:
+        from packaging.version import Version
+
+        return Version(new) < Version(current)
+    except Exception:
+        # packaging not available or invalid version strings - compare as tuples
+        try:
+            cur_parts = tuple(int(x) for x in current.split("."))
+            new_parts = tuple(int(x) for x in new.split("."))
+        except (ValueError, AttributeError):
+            return None
+        return new_parts < cur_parts
+
+
 def _verify_codesign(app_path: Path, current_app_path: Optional[Path] = None) -> bool:
     """Verify macOS code signature on the extracted .app bundle.
 
@@ -947,25 +1029,14 @@ def _verify_codesign(app_path: Path, current_app_path: Optional[Path] = None) ->
 
         # Reject version downgrade
         if current.version and new.version:
-            try:
-                from packaging.version import Version
-                if Version(new.version) < Version(current.version):
-                    logger.error(
-                        f"Rejecting update: version downgrade ({current.version} -> {new.version})"
-                    )
-                    return False
-            except Exception:
-                # packaging not available or invalid version strings - compare as tuples
-                try:
-                    cur_parts = tuple(int(x) for x in current.version.split("."))
-                    new_parts = tuple(int(x) for x in new.version.split("."))
-                    if new_parts < cur_parts:
-                        logger.error(
-                            f"Rejecting update: version downgrade ({current.version} -> {new.version})"
-                        )
-                        return False
-                except ValueError:
-                    logger.warning("Could not compare versions, allowing update")
+            downgrade = _is_version_downgrade(current.version, new.version)
+            if downgrade:
+                logger.error(
+                    f"Rejecting update: version downgrade ({current.version} -> {new.version})"
+                )
+                return False
+            if downgrade is None:
+                logger.warning("Could not compare versions, allowing update")
 
     return True
 
@@ -1038,6 +1109,9 @@ def stage_update(
         filename = _artifact_filename_from_url(download_url)
         dest = staging / filename
         logger.info("Staging update %s -> %s", version, dest)
+        if not _download_signature(download_url, dest):
+            clear_staged_update()
+            return False
         _download_to_file(download_url, dest, on_progress)
         _staging_meta_path().write_text(json.dumps({
             "version": str(version),
@@ -1126,6 +1200,9 @@ def apply_staged_update(
         tmp_dir = Path(tempfile.mkdtemp(prefix="betterflow-staged-"))
         artifact = tmp_dir / staged.name
         shutil.move(str(staged), str(artifact))
+        signature = update_signing.signature_path(staged)
+        if signature.is_file():  # absent is refused by the gate, not here
+            shutil.move(str(signature), str(update_signing.signature_path(artifact)))
     except Exception as e:
         logger.warning("Could not move staged artifact: %s", e)
         clear_staged_update()

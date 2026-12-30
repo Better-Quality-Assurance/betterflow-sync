@@ -33,6 +33,7 @@ dependencies = [
     "apscheduler>=3.10",
     "platformdirs>=3.0",
     "Pillow>=10.0",
+    "pynacl>=1.6.2,<2",
 ]
 
 [project.optional-dependencies]
