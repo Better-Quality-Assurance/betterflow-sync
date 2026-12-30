@@ -182,12 +182,91 @@ git commit -am "chore(release): 1.5.X"
 git tag v1.5.X
 git push --tags
 
-# 4. Create GitHub Release with both DMGs
-gh release create v1.5.X \
-    dist/BetterFlow-macOS-arm64.dmg \
-    dist/BetterFlow-macOS-x86_64.dmg \
-    --notes-from-tag
+# 4. Approve the release job in GitHub (Actions, the tag's run, "Review
+#    deployments"). It then signs and attaches every asset and its .sig. Approve
+#    within 5 days, or the built installers expire and the run must be redone.
 ```
+
+The tag must be `v` + the version in `src/__init__.py`, optionally with a
+`-beta.N` or `-rc.N` suffix. The release job refuses anything else.
+
+Do **not** create a release or upload assets by hand (the one exception is
+"Break-glass" below). The agent refuses any update without a valid `<asset>.sig`
+(see `src/update_signing.py`).
+
+## Update signing keys
+
+The agent trusts two public keys, listed in `TRUSTED_PUBLIC_KEYS`:
+
+- **main**: the private half is the secret `BETTERFLOW_UPDATE_SIGNING_KEY` in the
+  `release` environment. It cannot be read back.
+- **backup**: the private half is only in the password manager.
+
+Setup, once:
+
+1. Create the `release` environment on the repository, with a required reviewer.
+2. `python scripts/make_update_signing_key.py` (stores the main key, prints its
+   public key).
+3. `python scripts/make_update_signing_key.py --backup` (prints the backup
+   private key once: save it in the password manager, then the public key).
+4. Put **both** public keys in `TRUSTED_PUBLIC_KEYS`.
+
+A `workflow_dispatch` build made while the list still holds the placeholder must
+**never** be installed on a laptop: it refuses every update, so it can only be
+replaced by hand.
+
+## Canary: the first signed releases
+
+Publish nothing as stable until step 3 has passed. Canary machines are one per
+OS (macOS, Windows, Linux), with the update channel set to `beta` in the tray.
+
+1. **Release A**, the first with real keys, tagged `vX-beta.1`. Today's agents do
+   not check signatures, so they install it as usual.
+2. **Release B**, with a higher version number, tagged `vY-beta.1`. A new beta
+   suffix on the same number is not offered as an update.
+3. On each canary machine, confirm that B installs (the tray shows the new
+   version after the restart) and that `betterflow.log` has no `update refused`
+   line (`grep -i "update refused"`).
+4. Only then publish a stable release.
+
+## Break-glass: the main key is lost or leaked
+
+Installed agents still trust the backup key, so one release signed with it moves
+them to a new main key with no reinstalls. A leaked key stays trusted by every
+agent that has not yet taken that release.
+
+1. Create a new main key: `python scripts/make_update_signing_key.py --replace`.
+2. In `TRUSTED_PUBLIC_KEYS`, remove the old main key, keep the backup, add the
+   new main key. Bump the version.
+3. Tag it as **stable** (`vX`, no suffix) and approve the release job. It stays a
+   draft, which no agent can see. Its `.sig` files are made with the new main
+   key, which installed agents do not trust yet, so **do not publish it yet**.
+4. Sign the same assets with the backup key, from a checkout of that tag:
+
+```bash
+gh release download vX --dir assets
+read -rs BETTERFLOW_UPDATE_SIGNING_KEY   # paste the backup private key, Enter
+export BETTERFLOW_UPDATE_SIGNING_KEY
+files=(assets/BetterFlow-macOS-arm64.dmg assets/BetterFlow-macOS-x86_64.dmg
+  assets/BetterFlow-Windows-Update.zip assets/BetterFlow-Windows-Setup.exe
+  assets/BetterFlow-linux-x86_64.AppImage)
+python scripts/sign_release_assets.py "${files[@]}"
+unset BETTERFLOW_UPDATE_SIGNING_KEY
+python scripts/sign_release_assets.py --verify "${files[@]}"
+```
+
+5. Replace the signatures (the one allowed hand upload), then publish:
+
+```bash
+gh release upload vX assets/*.sig --clobber
+gh release edit vX --draft=false
+```
+
+6. Agents only look at the newest release. A laptop that was off will refuse a
+   later release signed with the new main key. Until every agent runs `vX` or
+   newer, repeat steps 4 and 5 for each release.
+7. Create a new backup key (`--backup`), save it, and add its public key in the
+   next release.
 
 ## MDM installer package (`make pkg`)
 

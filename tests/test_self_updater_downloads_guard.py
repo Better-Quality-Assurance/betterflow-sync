@@ -84,6 +84,9 @@ class TestApplyRefusesFromDownloads:
 
         artifact = tmp_path / "BetterFlow-macOS-arm64.dmg"
         artifact.write_bytes(b"x")
+        # The signature gate sits between the guard and extraction and has its
+        # own tests (test_update_signing.py).
+        monkeypatch.setattr(su, "_signature_allows_install", lambda path: True)
 
         with pytest.raises(RuntimeError, match="reached extraction"):
             su._apply_local_artifact(artifact)

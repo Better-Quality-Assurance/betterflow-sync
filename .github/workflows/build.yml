@@ -183,6 +183,21 @@ jobs:
           rm -f "$CERT_PATH"
           ./scripts/sign-mac.sh dist/BetterFlow.app
 
+      # A bundle that cannot verify signatures refuses every future update and
+      # cannot be fixed by one. Run the frozen app itself, after macOS signing
+      # (hardened runtime decides which libraries load).
+      - name: Check the bundle can verify update signatures
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) APP=dist/BetterFlow.app/Contents/MacOS/BetterFlow ;;
+            Windows) APP=dist/BetterFlow/BetterFlow.exe ;;
+            *) APP=dist/BetterFlow/BetterFlow ;;
+          esac
+          "$APP" --selftest-update-signing
+
       - name: Create macOS DMG
         if: runner.os == 'macOS'
         run: |
@@ -285,8 +300,10 @@ jobs:
           # 500 MB, shared by EVERY repo. At 3 days, one or two builds blocked
           # uploads org-wide (2026-11-22..27). The release job deletes these
           # once the GitHub Release holds them (release assets do not count
-          # toward the quota); 1 day covers a workflow_dispatch test build.
-          retention-days: 1
+          # toward the quota); 1 day covers a workflow_dispatch test build. A tag
+          # build keeps them 5 days, because the release job waits for approval
+          # and fails if they have expired by then.
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 5 || 1 }}
 
       # Best-effort teardown of the throwaway signing keychain + cert, even on
       # failure. Runners are ephemeral, but leaving the cert key around mid-job
@@ -301,11 +318,37 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    # Holds the signing key and waits for a required reviewer's approval, so a
+    # pushed tag alone signs nothing. The protection rules live in the repository
+    # settings, not here.
+    environment: release
     permissions:
       contents: write  # create the GitHub release + upload assets
       actions: write   # delete this run's installer artifacts once released
 
+    env:
+      RELEASE_ASSETS: >-
+        artifacts/BetterFlow-macOS-arm64.dmg
+        artifacts/BetterFlow-macOS-x86_64.dmg
+        artifacts/BetterFlow-Windows-Update.zip
+        artifacts/BetterFlow-Windows-Setup.exe
+        artifacts/BetterFlow-linux-x86_64.AppImage
+
     steps:
+      # For scripts/sign_release_assets.py and the trusted key list it reads.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install signing dependency
+        run: |
+          pip install --require-hashes --only-binary=:all: -r requirements-release-signing.txt
+
       - name: Download macOS ARM artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -330,10 +373,23 @@ jobs:
           name: BetterFlow-linux-x86_64
           path: ./artifacts
 
+      # FAILS, never skips, without the secret: agents refuse unsigned updates,
+      # so an unsigned release would strand all of them. This is the only step
+      # that sees the private key.
+      - name: Sign release assets
+        env:
+          BETTERFLOW_UPDATE_SIGNING_KEY: ${{ secrets.BETTERFLOW_UPDATE_SIGNING_KEY }}
+        run: python scripts/sign_release_assets.py $RELEASE_ASSETS
+
+      - name: Verify signatures against the embedded public keys
+        run: python scripts/sign_release_assets.py --verify $RELEASE_ASSETS
+
       - name: Create Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          fail_on_unmatched_files: true
           files: |
+            artifacts/*.sig
             artifacts/BetterFlow-macOS-arm64.dmg
             artifacts/BetterFlow-macOS-x86_64.dmg
             artifacts/BetterFlow-Windows-Update.zip
