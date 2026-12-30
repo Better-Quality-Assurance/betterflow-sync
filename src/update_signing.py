@@ -31,7 +31,12 @@ from nacl.signing import SigningKey, VerifyKey
 # verifies against it, a tag build fails on it (tests/test_update_signing.py)
 # and the release job refuses to sign (scripts/sign_release_assets.py).
 TRUSTED_PUBLIC_KEYS: tuple[str, ...] = (
-    "PLACEHOLDER-run-scripts/make_update_signing_key.py",
+    # Main key (created 2026-12-30; private half only in the GitHub `release`
+    # environment secret BETTERFLOW_UPDATE_SIGNING_KEY).
+    "izBF9Ie9LBAz2DwTOZexPNELzMpabFAHZuOM7TG8BEw=",
+    # Backup key (created 2026-12-30; private half only in Tudor's password
+    # manager). Break-glass use: docs/SIGNING.md.
+    "xizicCpVlOKO4MmLT/VgDT+RURxwzbWdaoaNB8P4DHc=",
 )
 
 SIGNATURE_SUFFIX = ".sig"
