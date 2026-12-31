@@ -33,6 +33,7 @@ class Trackers:
     def __init__(self, monkeypatch):
         self.now = 10_000.0
         self.exit_code = {IDLE: 255}
+        self.server_up = True
         self.launches: list[tuple[float, str]] = []
         self.stderr_targets: dict[str, object] = {}
         monkeypatch.setattr(aw_mod.time, "monotonic", lambda: self.now)
@@ -48,6 +49,7 @@ class Trackers:
         self.mgr._window_titles_captured_recently = lambda: None
         self.mgr._window_tracker_reachable = lambda: False
         self.mgr._wait_for_server = lambda: True
+        self.mgr._server_responding = lambda: self.server_up
 
     def _popen(self, args, **kwargs):
         name = args[0].rsplit("/", 1)[-1]
@@ -257,6 +259,67 @@ def test_the_data_server_is_never_held_back(trackers):
     trackers.tick(10)
 
     assert trackers.count(SERVER) == 10
+
+
+def test_an_outage_that_kills_everything_leaves_no_watcher_held_back(trackers):
+    trackers.exit_code = {}
+    trackers.start(SERVER, IDLE, WINDOW)
+    trackers.server_up = False
+    trackers.exit_code = {SERVER: 1, IDLE: 1, WINDOW: 1}
+    for proc in trackers.mgr._processes.values():
+        proc.poll.return_value = proc.returncode = 1
+    trackers.tick(10)
+
+    trackers.server_up = True
+    trackers.exit_code = {}
+    before = trackers.count(WINDOW), trackers.count(IDLE)
+    trackers.tick()
+
+    assert trackers.count(WINDOW) == before[0] + 1
+    assert trackers.count(IDLE) == before[1] + 1
+    assert all(p.poll() is None for p in trackers.mgr._processes.values())
+
+
+def test_the_idle_tracker_comes_back_when_the_server_answers_again(trackers):
+    """No server restart here: it is alive but not answering, then it is."""
+    trackers.server_up = False
+    trackers.exit_code = {IDLE: 1}
+    trackers.start(SERVER, IDLE)
+    trackers.tick(10)  # deep into the backoff
+
+    trackers.server_up = True
+    trackers.exit_code = {}
+    before = trackers.count()
+    trackers.tick()
+
+    assert trackers.count() == before + 1
+    trackers.tick()  # alive past the threshold
+    assert trackers.mgr.idle_exit_streak() == 0
+
+
+def test_a_server_restart_lifts_the_idle_backoff(trackers):
+    trackers.start(SERVER, IDLE)
+    trackers.exit_code = {IDLE: 255}
+    trackers.mgr._processes[IDLE].poll.return_value = 255
+    trackers.mgr._processes[IDLE].returncode = 255
+    trackers.tick(10)
+
+    trackers.mgr._processes[SERVER].poll.return_value = 1
+    trackers.mgr._processes[SERVER].returncode = 1
+    before = trackers.count()
+    trackers.tick()
+
+    assert trackers.count() == before + 1
+
+
+def test_the_window_tracker_is_never_held_back(trackers):
+    trackers.exit_code = {WINDOW: 255}
+    trackers.start(WINDOW)
+
+    trackers.tick(10)
+
+    assert trackers.count(WINDOW) == 10
+    assert trackers.mgr.idle_exit_streak() == 0
 
 
 def test_a_tracker_backing_off_is_not_logged_every_sync(trackers, caplog):
