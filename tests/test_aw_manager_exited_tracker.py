@@ -84,19 +84,19 @@ def trackers(monkeypatch):
 # --- telemetry ---------------------------------------------------------------
 
 
-def test_an_exited_idle_tracker_is_counted_even_with_inproc_afk(trackers):
+def test_an_exiting_idle_tracker_shows_even_with_inproc_afk(trackers):
     trackers.mgr.set_inproc_afk_active(True)
     trackers.start()
 
     trackers.tick(2)
 
     snap = trackers.mgr.health_snapshot()
-    assert snap.get("idle_tracker_exits") == 2
+    assert snap.get("idle_tracker_exit_streak") == 2
     assert snap["idle_tracker_stale_restarts"] == 0, "stale keeps its meaning"
 
 
 @responses.activate
-def test_the_heartbeat_forwards_the_exit_count():
+def test_the_heartbeat_forwards_the_exit_streak():
     responses.add(
         responses.POST,
         "https://betterflow.eu/api/agent/heartbeat",
@@ -107,11 +107,11 @@ def test_the_heartbeat_forwards_the_exit_count():
         api_url="https://betterflow.eu/api/agent", token="t", device_id="d"
     )
     try:
-        client.heartbeat(health={"idle_tracker_exits": 7})
+        client.heartbeat(health={"idle_tracker_exit_streak": 7})
     finally:
         client.close()
 
-    assert b'"idle_tracker_exits": 7' in responses.calls[-1].request.body
+    assert b'"idle_tracker_exit_streak": 7' in responses.calls[-1].request.body
 
 
 def test_the_restart_loop_alert_fires_for_an_exiting_tracker(trackers):
@@ -131,7 +131,52 @@ def test_the_restart_loop_alert_fires_for_an_exiting_tracker(trackers):
     ]
     assert len(alerts) == 1
     assert alerts[0].kwargs["context"]["stale_restarts"] == 0
-    assert alerts[0].kwargs["context"]["exit_restarts"] >= 5
+    assert alerts[0].kwargs["context"]["idle_tracker_exit_streak"] >= 5
+
+
+def test_a_recovered_tracker_reports_zero(trackers):
+    trackers.start()
+    trackers.tick(10)
+    assert trackers.mgr.health_snapshot().get("idle_tracker_exit_streak", 0) >= 3
+
+    trackers.exit_code = {}
+    trackers.tick(40)
+
+    assert trackers.mgr.health_snapshot().get("idle_tracker_exit_streak") == 0
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        lambda mgr: mgr.stop(),
+        lambda mgr: mgr.set_inproc_afk_active(True),
+    ],
+    ids=["whole-stack", "idle-tracker-only"],
+)
+def test_a_tracker_stopped_on_purpose_reports_zero(trackers, stop):
+    trackers.mgr._stop_external_when_inproc = True
+    trackers.mgr._reap_orphan_processes = lambda *a: None
+    trackers.start()
+    trackers.tick(10)
+
+    stop(trackers.mgr)
+
+    assert trackers.mgr.health_snapshot().get("idle_tracker_exit_streak") == 0
+
+
+def test_a_tracker_seen_alive_too_briefly_has_not_recovered(trackers):
+    trackers.start()
+    trackers.tick(2)
+    trackers.exit_code = {}
+    trackers.tick()  # third exit in a row: held back
+    trackers.tick(every=aw_mod.EXIT_BACKOFF_BASE)  # relaunched, up for now
+    trackers.tick(every=aw_mod.EXIT_STABLE_SECONDS - 1)
+
+    proc = trackers.mgr._processes[IDLE]
+    proc.poll.return_value = proc.returncode = 255
+    trackers.tick()
+
+    assert trackers.mgr.idle_tracker_exit_streak() == 4
 
 
 # --- diagnosis ---------------------------------------------------------------
@@ -221,7 +266,7 @@ def test_a_successful_run_resets_the_backoff(trackers):
     trackers.tick(10)
     trackers.exit_code = {}  # the other instance went away
     trackers.tick(40)  # next retry comes up and stays up
-    assert trackers.mgr.idle_exit_streak() == 0
+    assert trackers.mgr.idle_tracker_exit_streak() == 0
 
     trackers.mgr._processes[IDLE].poll.return_value = 255
     trackers.mgr._processes[IDLE].returncode = 255
@@ -237,7 +282,7 @@ def test_a_different_exit_code_starts_a_new_streak(trackers):
     trackers.exit_code = {IDLE: 1}
     trackers.tick(10)
 
-    assert trackers.mgr.idle_exit_streak() >= 1
+    assert trackers.mgr.idle_tracker_exit_streak() >= 1
     times = [int(t) for t, _ in trackers.launches]
     assert times[3] - times[2] == 60, "a new code restarts immediately"
 
@@ -249,7 +294,7 @@ def test_a_healthy_tracker_is_left_alone(trackers):
     trackers.tick(30)
 
     assert trackers.launches == []
-    assert trackers.mgr.idle_exit_streak() == 0
+    assert trackers.mgr.idle_tracker_exit_streak() == 0
 
 
 def test_the_data_server_is_never_held_back(trackers):
@@ -294,7 +339,7 @@ def test_the_idle_tracker_comes_back_when_the_server_answers_again(trackers):
 
     assert trackers.count() == before + 1
     trackers.tick()  # alive past the threshold
-    assert trackers.mgr.idle_exit_streak() == 0
+    assert trackers.mgr.idle_tracker_exit_streak() == 0
 
 
 def test_a_server_restart_lifts_the_idle_backoff(trackers):
@@ -319,7 +364,7 @@ def test_the_window_tracker_is_never_held_back(trackers):
     trackers.tick(10)
 
     assert trackers.count(WINDOW) == 10
-    assert trackers.mgr.idle_exit_streak() == 0
+    assert trackers.mgr.idle_tracker_exit_streak() == 0
 
 
 def test_a_tracker_backing_off_is_not_logged_every_sync(trackers, caplog):

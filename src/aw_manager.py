@@ -741,9 +741,6 @@ class AWManager:
         # restarts)" fleet alert reflects idle-tracker churn alone, not a flapping
         # window tracker bleeding into the figure.
         self._idle_stale_restart_count: int = 0
-        # Times bf-idle-tracker was found EXITED this session. Separate from the
-        # stale count above: that one means "alive but not advancing Active time".
-        self._idle_exit_count: int = 0
         # The idle tracker's last exit: (process, code, in-a-row, retry_at).
         self._idle_exit: tuple = (None, None, 0, 0.0)
         # The data server did not answer while that streak was running.
@@ -942,6 +939,7 @@ class AWManager:
         """Terminate the bf-idle-tracker process if we're running it, and reap any
         orphan so it can't keep posting to the AFK bucket. No-op if not running.
         Caller holds _lifecycle_lock."""
+        self._idle_exit = (None, None, 0, 0.0)
         proc = self._processes.pop(IDLE_TRACKER, None)
         if proc is not None and proc.poll() is None:
             logger.info("Stopping %s (in-process AFK is the sole source)", IDLE_TRACKER)
@@ -1856,6 +1854,7 @@ class AWManager:
         # a prior cycle survives suppression, and a device that is not
         # capturing BY DESIGN reports itself as attached to a dead server.
         self._external_server_not_responding = False
+        self._idle_exit = (None, None, 0, 0.0)
         if not self._processes:
             return
 
@@ -2048,7 +2047,7 @@ class AWManager:
         """
         with self._lifecycle_lock:
             idle_restarts = self._idle_stale_restart_count
-            idle_exits = self._idle_exit_count
+            idle_exit_streak = self._idle_exit[2]
             blind = self._idle_tracker_blind
             window_blind = self._window_tracker_blind
             inproc = self._inproc_afk_active
@@ -2073,9 +2072,10 @@ class AWManager:
             # idle-tracker-only — window-tracker restarts are excluded so this
             # figure isn't inflated by an unrelated flapping window watcher.
             "idle_tracker_stale_restarts": idle_restarts,
-            # The tracker process died. Counted even with in-process AFK, where
-            # the stale count above can never move.
-            "idle_tracker_exits": idle_exits,
+            # Times in a row the tracker process has exited with one code, NOW:
+            # 0 once it runs again. Moves even with in-process AFK, where the
+            # stale count above never does.
+            "idle_tracker_exit_streak": idle_exit_streak,
             "idle_tracker_blind": blind,
             # Chronically-blind window tracker: per-app attribution is degraded
             # even though active/billed time keeps flowing — lets the backend tell
@@ -2493,7 +2493,6 @@ class AWManager:
                 delay = min(EXIT_BACKOFF_BASE * 2**doublings, EXIT_BACKOFF_MAX)
             retry_at = now + delay
             self._idle_exit = (proc, proc.returncode, streak, retry_at)
-            self._idle_exit_count += 1
             if proc.returncode != 0:
                 logger.warning(
                     "%s exited with code %s: %s (%d in a row%s)",
@@ -2505,7 +2504,7 @@ class AWManager:
                 )
         return now >= retry_at
 
-    def idle_exit_streak(self) -> int:
+    def idle_tracker_exit_streak(self) -> int:
         """Times in a row bf-idle-tracker has exited with the same code."""
         with self._lifecycle_lock:
             return self._idle_exit[2]

@@ -180,7 +180,7 @@ def test_restart_loop_message_does_not_carry_the_restart_count():
         del coord._monitor_capture_health  # the real one, not the stub
         coord.aw_manager.is_managing = True
         coord.aw_manager.stale_restart_count.return_value = restarts
-        coord.aw_manager.idle_exit_streak.return_value = 0
+        coord.aw_manager.idle_tracker_exit_streak.return_value = 0
         coord._restart_loop_escalated = False
         coord._monitor_capture_health()
         got = [
@@ -195,7 +195,7 @@ def test_restart_loop_message_does_not_carry_the_restart_count():
     assert a.args[0] == b.args[0], (a.args[0], b.args[0])
     assert b.kwargs["context"] == {
         "stale_restarts": threshold + 9,
-        "exit_restarts": 0,
+        "idle_tracker_exit_streak": 0,
     }
 
 
