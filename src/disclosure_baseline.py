@@ -549,6 +549,10 @@ UNWATCHED_CONFIG_FIELDS: dict[str, str] = {
 #: a new thing reported about the employee's machine.
 HEARTBEAT_HEALTH_KEYS: tuple[str, ...] = (
     "idle_tracker_stale_restarts",
+    # How many times the idle tracker process was found exited (#345). Same
+    # category as the restart count above: whether a watcher on this machine
+    # works, never what the person did.
+    "idle_tracker_exits",
     "idle_tracker_blind",
     "inproc_afk",
     "afk_event_age_seconds",
