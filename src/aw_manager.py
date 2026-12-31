@@ -93,6 +93,9 @@ EXIT_BACKOFF_MAX = 1800  # 30 minutes
 # Alive this long at a health check = a successful run; the streak resets.
 EXIT_STABLE_SECONDS = 30
 STDERR_CAPTURE_MAX_BYTES = 64 * 1024
+# Failed /info probes IN A ROW that make the data server "was down". One or two
+# missed 2s answers from a healthy server must not lift the idle backoff.
+SERVER_OUTAGE_PROBES = 3
 # A window tracker that has emitted ZERO events this long after launch (its bucket
 # is still empty) is blind, not just quiet — aw-watcher-window heartbeats even a
 # static window, so a healthy one emits within seconds. Past this grace, with AW
@@ -743,8 +746,8 @@ class AWManager:
         self._idle_stale_restart_count: int = 0
         # The idle tracker's last exit: (process, code, in-a-row, retry_at).
         self._idle_exit: tuple = (None, None, 0, 0.0)
-        # The data server did not answer while that streak was running.
-        self._server_down_in_streak: bool = False
+        # Probes in a row the data server has missed while that streak runs.
+        self._server_misses: int = 0
         # Consecutive bf-idle-tracker stale-restarts that didn't take; once it
         # crosses IDLE_BLIND_RESTART_THRESHOLD the tracker is treated as blind
         # (missing Input Monitoring) — restarts back off and the app re-prompts.
@@ -2200,11 +2203,14 @@ class AWManager:
 
         # An idle tracker that died because the server was away must not stay
         # held back once it answers. Probed only while there is a streak.
-        if self._idle_exit[2]:
-            up = self._server_responding()
-            if up and self._server_down_in_streak:
-                self._forgive_idle_exits()
-            self._server_down_in_streak = not up
+        if not self._idle_exit[2]:
+            self._server_misses = 0
+        elif not self._server_responding():
+            self._server_misses += 1
+        elif self._server_misses >= SERVER_OUTAGE_PROBES:
+            self._forgive_idle_exits()
+        else:
+            self._server_misses = 0
 
         server_restarted = False
         for name, proc in list(self._processes.items()):
@@ -2477,6 +2483,7 @@ class AWManager:
         """Drop the streak and its delay, keeping which exit was already seen."""
         proc, code, _, _ = self._idle_exit
         self._idle_exit = (proc, code, 0, 0.0)
+        self._server_misses = 0
 
     def _exit_restart_due(self, name: str, proc) -> bool:
         """Whether to restart an exited component now. Only the idle tracker is

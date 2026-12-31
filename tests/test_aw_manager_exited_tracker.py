@@ -5,8 +5,10 @@ One Mac restarted bf-idle-tracker every sync for days: it exited 255 with
 the restarts and the fleet view said healthy.
 """
 
+import itertools
 import logging
 import platform
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -164,19 +166,30 @@ def test_a_tracker_stopped_on_purpose_reports_zero(trackers, stop):
     assert trackers.mgr.health_snapshot().get("idle_tracker_exit_streak") == 0
 
 
-def test_a_tracker_seen_alive_too_briefly_has_not_recovered(trackers):
+def _relaunched_after_three_exits(trackers):
     trackers.start()
     trackers.tick(2)
     trackers.exit_code = {}
     trackers.tick()  # third exit in a row: held back
-    trackers.tick(every=aw_mod.EXIT_BACKOFF_BASE)  # relaunched, up for now
-    trackers.tick(every=aw_mod.EXIT_STABLE_SECONDS - 1)
+    trackers.tick(every=120)  # relaunched, up for now
+
+
+def test_alive_for_29_seconds_is_not_a_successful_run(trackers):
+    _relaunched_after_three_exits(trackers)
+    trackers.tick(every=29)
 
     proc = trackers.mgr._processes[IDLE]
     proc.poll.return_value = proc.returncode = 255
     trackers.tick()
 
     assert trackers.mgr.idle_tracker_exit_streak() == 4
+
+
+def test_alive_for_31_seconds_is_a_successful_run(trackers):
+    _relaunched_after_three_exits(trackers)
+    trackers.tick(every=31)
+
+    assert trackers.mgr.idle_tracker_exit_streak() == 0
 
 
 # --- diagnosis ---------------------------------------------------------------
@@ -340,6 +353,73 @@ def test_the_idle_tracker_comes_back_when_the_server_answers_again(trackers):
     assert trackers.count() == before + 1
     trackers.tick()  # alive past the threshold
     assert trackers.mgr.idle_tracker_exit_streak() == 0
+
+
+def _every_other_probe_fails():
+    answers = itertools.cycle([False, True])
+    return lambda: next(answers)
+
+
+def _one_probe_in_ten_fails():
+    rng = random.Random(345)
+    return lambda: rng.random() >= 0.10
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [_every_other_probe_fails, _one_probe_in_ten_fails],
+    ids=["every-other", "one-in-ten"],
+)
+def test_missed_probes_of_a_healthy_server_keep_the_backoff(trackers, probe):
+    trackers.mgr._server_responding = probe()  # exit 255 is not the server's doing
+    trackers.start()
+    trackers.tick(240, every=30)  # two hours: well into the backoff
+    before = trackers.count()
+
+    streaks = []
+    for _ in range(120):  # one more hour
+        trackers.tick(every=30)
+        streaks.append(trackers.mgr.idle_tracker_exit_streak())
+
+    assert trackers.count() - before <= 3
+    assert min(streaks) > 0
+
+
+@pytest.mark.parametrize("missed, lifted", [(2, 0), (3, 1)])
+def test_the_server_counts_as_down_after_three_missed_probes(trackers, missed, lifted):
+    trackers.start()
+    trackers.tick(10)  # deep into the backoff
+    before = trackers.count()
+
+    trackers.server_up = False
+    trackers.tick(missed, every=5)
+    trackers.server_up = True
+    trackers.tick(every=5)
+
+    assert trackers.count() - before == lifted
+
+
+def test_missed_probes_do_not_carry_over_to_the_next_streak(trackers):
+    trackers.start()
+    trackers.tick(3)
+    trackers.server_up = False
+    trackers.tick(2, every=5)  # two misses, then the tracker recovers
+    trackers.exit_code = {}
+    trackers.tick(40)
+    assert trackers.mgr.idle_tracker_exit_streak() == 0
+
+    trackers.exit_code = {IDLE: 255}
+    proc = trackers.mgr._processes[IDLE]
+    proc.poll.return_value = proc.returncode = 255
+    trackers.server_up = True
+    trackers.tick(5)
+    before = trackers.count()
+    trackers.server_up = False
+    trackers.tick(every=5)  # one miss in the new streak
+    trackers.server_up = True
+    trackers.tick(every=5)
+
+    assert trackers.count() == before
 
 
 def test_a_server_restart_lifts_the_idle_backoff(trackers):
