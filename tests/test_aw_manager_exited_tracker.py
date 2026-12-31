@@ -400,26 +400,23 @@ def test_the_server_counts_as_down_after_three_missed_probes(trackers, missed, l
 
 
 def test_missed_probes_do_not_carry_over_to_the_next_streak(trackers):
-    trackers.start()
-    trackers.tick(3)
+    _relaunched_after_three_exits(trackers)
     trackers.server_up = False
-    trackers.tick(2, every=5)  # two misses, then the tracker recovers
-    trackers.exit_code = {}
-    trackers.tick(40)
+    trackers.tick(2, every=20)  # two misses; the streak ends while they stand
     assert trackers.mgr.idle_tracker_exit_streak() == 0
+    trackers.server_up = True
+    trackers.tick()
 
     trackers.exit_code = {IDLE: 255}
     proc = trackers.mgr._processes[IDLE]
     proc.poll.return_value = proc.returncode = 255
-    trackers.server_up = True
-    trackers.tick(5)
-    before = trackers.count()
+    trackers.tick()
     trackers.server_up = False
-    trackers.tick(every=5)  # one miss in the new streak
+    trackers.tick()  # one miss in the new streak
     trackers.server_up = True
-    trackers.tick(every=5)
+    trackers.tick()
 
-    assert trackers.count() == before
+    assert trackers.mgr.idle_tracker_exit_streak() == 3
 
 
 def test_a_server_restart_lifts_the_idle_backoff(trackers):
