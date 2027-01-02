@@ -1763,8 +1763,9 @@ class SyncCoordinator:
             # silently; error_reporter dedup throttles.
             try:
                 restarts = self.aw_manager.stale_restart_count()
+                exit_streak = self.aw_manager.idle_tracker_exit_streak()
                 if (
-                    restarts >= self._RESTART_LOOP_ALERT_THRESHOLD
+                    max(restarts, exit_streak) >= self._RESTART_LOOP_ALERT_THRESHOLD
                     and not self._restart_loop_escalated
                     and self.error_reporter is not None
                 ):
@@ -1774,7 +1775,10 @@ class SyncCoordinator:
                         "Idle-tracker restart loop not converging this session",
                         level="warning",
                         tags={"component": "idle-tracker"},
-                        context={"stale_restarts": restarts},
+                        context={
+                            "stale_restarts": restarts,
+                            "idle_tracker_exit_streak": exit_streak,
+                        },
                         fingerprint="idle-tracker-restart-loop",
                     )
                     # Once per session — the restart count is monotonic, so

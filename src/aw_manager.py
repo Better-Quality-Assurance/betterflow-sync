@@ -54,6 +54,11 @@ except ImportError:  # pragma: no cover - frozen/script import path
     from machine_arch import common_arches
 
 try:
+    from .config import Config
+except ImportError:  # pragma: no cover - frozen/script import path
+    from config import Config
+
+try:
     from .aw_release import (  # noqa: F401
         AW_TO_BF_NAMES,
         AW_VERSION,
@@ -79,6 +84,18 @@ except ImportError:  # pragma: no cover - frozen/script import path
 STARTUP_TIMEOUT = 10  # seconds to wait for server to be ready
 SHUTDOWN_TIMEOUT = 5  # seconds before force-killing
 STALE_THRESHOLD = 120  # seconds with no new events before force-restarting watcher
+# An idle tracker that keeps exiting with the same code (#345: exit 255, "Another
+# instance is already running") cannot be fixed by restarting it every sync.
+# From the EXIT_BACKOFF_THRESHOLD-th exit in a row the wait doubles, capped.
+EXIT_BACKOFF_THRESHOLD = 3
+EXIT_BACKOFF_BASE = 120  # seconds
+EXIT_BACKOFF_MAX = 1800  # 30 minutes
+# Alive this long at a health check = a successful run; the streak resets.
+EXIT_STABLE_SECONDS = 30
+STDERR_CAPTURE_MAX_BYTES = 64 * 1024
+# Failed /info probes IN A ROW that make the data server "was down". One or two
+# missed 2s answers from a healthy server must not lift the idle backoff.
+SERVER_OUTAGE_PROBES = 3
 # A window tracker that has emitted ZERO events this long after launch (its bucket
 # is still empty) is blind, not just quiet — aw-watcher-window heartbeats even a
 # static window, so a healthy one emits within seconds. Past this grace, with AW
@@ -727,6 +744,10 @@ class AWManager:
         # restarts)" fleet alert reflects idle-tracker churn alone, not a flapping
         # window tracker bleeding into the figure.
         self._idle_stale_restart_count: int = 0
+        # The idle tracker's last exit: (process, code, in-a-row, retry_at).
+        self._idle_exit: tuple = (None, None, 0, 0.0)
+        # Probes in a row the data server has missed while that streak runs.
+        self._server_misses: int = 0
         # Consecutive bf-idle-tracker stale-restarts that didn't take; once it
         # crosses IDLE_BLIND_RESTART_THRESHOLD the tracker is treated as blind
         # (missing Input Monitoring) — restarts back off and the app re-prompts.
@@ -921,6 +942,7 @@ class AWManager:
         """Terminate the bf-idle-tracker process if we're running it, and reap any
         orphan so it can't keep posting to the AFK bucket. No-op if not running.
         Caller holds _lifecycle_lock."""
+        self._idle_exit = (None, None, 0, 0.0)
         proc = self._processes.pop(IDLE_TRACKER, None)
         if proc is not None and proc.poll() is None:
             logger.info("Stopping %s (in-process AFK is the sole source)", IDLE_TRACKER)
@@ -1835,6 +1857,7 @@ class AWManager:
         # a prior cycle survives suppression, and a device that is not
         # capturing BY DESIGN reports itself as attached to a dead server.
         self._external_server_not_responding = False
+        self._idle_exit = (None, None, 0, 0.0)
         if not self._processes:
             return
 
@@ -1989,7 +2012,14 @@ class AWManager:
                 if name in self._disabled_components:
                     continue
                 if proc.poll() is not None:
-                    logger.warning(f"{name} has exited (code {proc.returncode})")
+                    # Already reported, with its reason, while backing off.
+                    level = (
+                        logging.DEBUG
+                        if self._idle_exit[0] is proc
+                        and time.monotonic() < self._idle_exit[3]
+                        else logging.WARNING
+                    )
+                    logger.log(level, f"{name} has exited (code {proc.returncode})")
                     return False
             return True
 
@@ -2020,6 +2050,7 @@ class AWManager:
         """
         with self._lifecycle_lock:
             idle_restarts = self._idle_stale_restart_count
+            idle_exit_streak = self._idle_exit[2]
             blind = self._idle_tracker_blind
             window_blind = self._window_tracker_blind
             inproc = self._inproc_afk_active
@@ -2044,6 +2075,10 @@ class AWManager:
             # idle-tracker-only — window-tracker restarts are excluded so this
             # figure isn't inflated by an unrelated flapping window watcher.
             "idle_tracker_stale_restarts": idle_restarts,
+            # Times in a row the tracker process has exited with one code, NOW:
+            # 0 once it runs again. Moves even with in-process AFK, where the
+            # stale count above never does.
+            "idle_tracker_exit_streak": idle_exit_streak,
             "idle_tracker_blind": blind,
             # Chronically-blind window tracker: per-app attribution is degraded
             # even though active/billed time keeps flowing — lets the backend tell
@@ -2166,11 +2201,24 @@ class AWManager:
         if not binaries_dir:
             return False
 
+        # An idle tracker that died because the server was away must not stay
+        # held back once it answers. Probed only while there is a streak.
+        if not self._idle_exit[2]:
+            self._server_misses = 0
+        elif not self._server_responding():
+            self._server_misses += 1
+        elif self._server_misses >= SERVER_OUTAGE_PROBES:
+            self._forgive_idle_exits()
+        else:
+            self._server_misses = 0
+
         server_restarted = False
         for name, proc in list(self._processes.items()):
             if name in self._disabled_components:
                 continue
-            if proc.poll() is not None:
+            if proc.poll() is None:
+                self._note_running(name)
+            elif self._exit_restart_due(name, proc):
                 logger.info(
                     f"Restarting {name} (exited with code {proc.returncode})"
                 )
@@ -2416,6 +2464,85 @@ class AWManager:
                 if binaries_dir:
                     self._start_component("bf-idle-tracker", binaries_dir)
 
+    def _note_running(self, name: str) -> None:
+        """A live idle tracker: end its exit streak once it has run long enough,
+        and keep its stderr capture bounded."""
+        if name != IDLE_TRACKER:
+            return
+        try:
+            path = self._stderr_path(name)
+            if path.stat().st_size > STDERR_CAPTURE_MAX_BYTES:
+                os.truncate(path, 0)
+        except OSError:
+            pass
+        running_for = self._component_running_seconds(name)
+        if running_for is not None and running_for >= EXIT_STABLE_SECONDS:
+            self._idle_exit = (None, None, 0, 0.0)
+
+    def _forgive_idle_exits(self) -> None:
+        """Drop the streak and its delay, keeping which exit was already seen."""
+        proc, code, _, _ = self._idle_exit
+        self._idle_exit = (proc, code, 0, 0.0)
+        self._server_misses = 0
+
+    def _exit_restart_due(self, name: str, proc) -> bool:
+        """Whether to restart an exited component now. Only the idle tracker is
+        ever held back: without the others, capture stops."""
+        if name != IDLE_TRACKER:
+            return True
+        now = time.monotonic()
+        seen, code, streak, retry_at = self._idle_exit
+        if seen is not proc:
+            streak = streak + 1 if proc.returncode == code else 1
+            delay = 0
+            if streak >= EXIT_BACKOFF_THRESHOLD:
+                doublings = min(streak - EXIT_BACKOFF_THRESHOLD, 10)
+                delay = min(EXIT_BACKOFF_BASE * 2**doublings, EXIT_BACKOFF_MAX)
+            retry_at = now + delay
+            self._idle_exit = (proc, proc.returncode, streak, retry_at)
+            if proc.returncode != 0:
+                logger.warning(
+                    "%s exited with code %s: %s (%d in a row%s)",
+                    name,
+                    proc.returncode,
+                    self._last_stderr_line(name) or "no error output captured",
+                    streak,
+                    f"; next restart in {delay}s" if delay else "",
+                )
+        return now >= retry_at
+
+    def idle_tracker_exit_streak(self) -> int:
+        """Times in a row bf-idle-tracker has exited with the same code."""
+        with self._lifecycle_lock:
+            return self._idle_exit[2]
+
+    # Only the idle tracker's stderr is captured: it never sees window titles,
+    # the window tracker's error output could carry one into the log.
+    @staticmethod
+    def _stderr_path(name: str) -> Path:
+        return Config.get_log_dir() / f"{name}.stderr.log"
+
+    def _open_stderr_capture(self, name: str):
+        """A fresh append-mode capture file for one launch, or None."""
+        try:
+            path = self._stderr_path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
+            return open(path, "ab")
+        except OSError as e:
+            logger.warning("Cannot capture %s error output: %s", name, e)
+            return None
+
+    def _last_stderr_line(self, name: str) -> str:
+        try:
+            with open(self._stderr_path(name), "rb") as f:
+                f.seek(max(0, f.seek(0, os.SEEK_END) - 4096))
+                tail = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+        lines = [line.strip("\x00 \t") for line in tail.splitlines()]
+        return next((line[-300:] for line in reversed(lines) if line), "")
+
     def _start_component(self, name: str, binaries_dir: str) -> bool:
         """Start a single tracker component."""
         binary_path = _resolve_binary_path(binaries_dir, name)
@@ -2470,9 +2597,20 @@ class AWManager:
                 os.makedirs(os.path.dirname(db_path), exist_ok=True)
                 args.extend(["--dbpath", db_path])
 
-            proc = subprocess.Popen(args, **kwargs)
+            capture = (
+                self._open_stderr_capture(name) if name == IDLE_TRACKER else None
+            )
+            if capture:
+                kwargs["stderr"] = capture
+            try:
+                proc = subprocess.Popen(args, **kwargs)
+            finally:
+                if capture:
+                    capture.close()  # the child keeps its own handle
             self._processes[name] = proc
             self._component_started_at[name] = time.monotonic()
+            if name == BF_SERVER:
+                self._forgive_idle_exits()
             # A component that actually launched proves this device's binaries
             # both exist AND execute, so unlatch here as well. The clear in
             # _start_locked is not enough now that the latch can be set from a

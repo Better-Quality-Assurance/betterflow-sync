@@ -490,6 +490,10 @@ class BetterFlowClient(BaseApiClient):
     # report ("this device has no readable serial"), not an absent value.
     HEARTBEAT_HEALTH_KEYS = (
         "idle_tracker_stale_restarts",
+        # Times in a row the idle tracker process has just exited (#345); 0 once
+        # it runs again. A watcher-health integer from our own child's exit code,
+        # nothing about what the person did.
+        "idle_tracker_exit_streak",
         "idle_tracker_blind",
         "inproc_afk",
         "afk_event_age_seconds",
